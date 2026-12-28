@@ -1,6 +1,6 @@
 {
   "name": "clock-server",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "private": true,
   "description": "clock-v5 E2EE relay: Cloudflare Worker + Durable Object (SQLite) + D1 backup. The worker stores opaque AEAD ciphertext and relays WebSocket frames; it holds no content keys and can read nothing.",
   "license": "GPL-3.0",
@@ -11,8 +11,10 @@
     "typecheck": "tsc --noEmit"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
+    "@cloudflare/workers-types": "^5.20261223.1",
     "typescript": "^5.9.3",
-    "vitest": "^3.2.4",
+    "vitest": "^5.1.2",
     "wrangler": "^4.177.0"
   }
 }

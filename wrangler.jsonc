@@ -1,0 +1,30 @@
+{
+  // Cloudflare Worker config for clock-server (protocol v5.1).
+  // Deploy runbook: see README.md. The D1 database_id is a placeholder;
+  // `wrangler d1 create clock-backup` prints the real id — set it before
+  // the first deploy. ADMIN_SECRET is a deploy-time secret
+  // (`wrangler secret put ADMIN_SECRET`, 64 lowercase hex chars) and is
+  // deliberately NOT declared here: secrets never live in this repo.
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "api",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "durable_objects": {
+    "bindings": [{ "name": "STORE", "class_name": "Store" }]
+  },
+  // New-form DO namespace declaration (replaces legacy "migrations"):
+  // provisions the Store namespace on first deploy. SQLite-backed (free tier).
+  "exports": {
+    "Store": { "type": "durable-object", "storage": "sqlite" }
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "clock-backup",
+      "database_id": "SET_AT_DEPLOY",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "triggers": { "crons": ["0 3 * * *"] },
+  "observability": { "enabled": true }
+}
