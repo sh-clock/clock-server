@@ -1,0 +1,616 @@
+================================================================================
+PROTOCOL v5.0 — ENCRYPTED CLOCK WIRE SPECIFICATION
+2026-12-01 — supersedes v4.2; photo domain retired (L5)
+================================================================================
+
+0. CHANGE LOG v4.2 -> v5.0
+--------------------------------------------------------------------------------
+Photo retirement (cut, not migrated):
+  * DELETED from v4.2: §15-§18 (photo crypto, photo_index buckets, blob
+    routes, PHOTO_PULL), GET /status, all blob and ack routes, R2 usage,
+    the staged table, K_wrap, every photo-specific constant and cap.
+  * The clock's write surface is now EMPTY: the clock never writes rows,
+    never POSTs, never acks. Clock bearer class = GET + WS only.
+  * Server is Worker + DO(SQLite) + D1. No R2, no storage line item,
+    free tier end to end, $0/month steady state (L6).
+  * D1 backup loses the sweep step; rotation Type B loses the drain and
+    re-wrap steps (no staging, no k_wrapped).
+
+Inherited unchanged from v4.2 (the row-layer audit fixes):
+  maxver high-water floor + ver-conditioned DELETE; key epoch ep (clear
+  envelope field, AAD-bound, server-checked on PUT); WS frame AAD
+  "ws"||kind||ts + stateless occ binding; 60B bootstrap wrap; Argon2id
+  KEK (config-carried; runs only on phones/CLI); setup channel with SAS;
+  429 policy; alarm NVS suppression + escalation cap; home-TZ rotation.
+
+Device posture (standing decisions, §18): no Secure Boot, no flash
+encryption, no NVS encryption. The operative threat surface is the
+open-internet server + network path (T1-T4); physical attack is out of
+scope. Production clock is split: C61 = network+crypto engine (holds
+all key material), P4 = display+alarm application (holds none). The
+split is device-internal; the wire cannot tell.
+
+Key domain strings re-versioned to "clock-v5/<domain>" (fresh
+bootstrap; nothing is deployed, so this is free).
+
+1. SCOPE, THREAT MODEL, DESIGN LAWS
+--------------------------------------------------------------------------------
+Participants: one user. Clients: ESP32-S3 prototype clock (monolithic),
+ESP32-P4 + ESP32-C61 production clock (split, §18), phone forks (Clock,
+DAVx5, trudido), CLI. Server: Cloudflare Worker + Durable Object (SQLite)
++ D1 backup. Single tenant. No R2.
+
+Threat model (PASSIVE):
+  T1  The server is honest-but-curious. It sees metadata only: row ids,
+      vers, epochs, ciphertext sizes, timing, IP. No content ever.
+  T2  The server cannot fabricate data any client accepts: all
+      application data is AEAD-authenticated under keys it never holds.
+  T3  Unauthenticated anything -> empty 404 (silent drop). No error
+      differentiation, no existence oracle, no enumeration.
+  T4  Active network attackers are out of scope beyond TLS; the AEAD
+      layer is the boundary, TLS is transport hygiene.
+  Out of scope: a malicious server, traffic analysis, multi-user
+      isolation, physical attack (standing decision, §0/§18).
+
+Design laws:
+  L1  Server is an untrusted relay of opaque bytes.
+  L2  All-symmetric, one primitive family: AES-256-GCM everywhere.
+      Hardware on S3/P4; software on the C61 is free at this volume.
+  L3  No-auth -> empty 404. Always. Everywhere.
+  L4  Clock is offline-first: alarms, display, cached rows work with
+      the network gone; nothing on the clock blocks on the server.
+  L5  Features that do not serve the clock/phone pair are cut. Photos
+      were cut by this law.
+  L6  Free tier end to end; $0/month steady state.
+
+Server-enforced vs client-enforced: the server enforces only what is
+visible in clear (sizes, ver comparisons, ep equality, rates, bearer
+gates). Content caps (05:00 floor, alarm/todo counts, windows) are
+client conventions the server cannot read and must not try.
+
+2. CONSTANTS
+--------------------------------------------------------------------------------
+  PASSWORD_LEN_MIN        40 characters (user-chosen, high entropy)
+  KDF_DEFAULT             argon2id, m=65536 KiB, t=3, p=1
+  KDF_LEGACY              pbkdf2-hmac-sha256, iters >= 600000 (read-
+                          compat only; new bootstraps MUST NOT emit)
+  KDF_SALT_LEN            16 bytes (random, stored clear in config)
+  MASTER_KEY_LEN          32 bytes (AES1)
+  WRAPPED_LEN             60 bytes = 12B nonce || 32B ct || 16B tag
+  HKDF                    HKDF-SHA256, ikm = AES1, salt = "",
+                          info = "clock-v5/<domain>" (all four in §3)
+  AUTH_TOKEN_LEN          32 bytes (transported as 64 lowercase hex)
+  GCM_NONCE_LEN           12 bytes
+  GCM_TAG_LEN             16 bytes
+  ROW_CT_MAX              65536 bytes (64KiB, ct incl. tag)
+  VER_WIDTH               u32, first accepted value 1
+  EPOCH_WIDTH             u32, first value 1, +1 per Type B (§15)
+  ROW_WRITE_RATE_MAX      120 per minute per principal
+  WS_PING_INTERVAL        300 s +- 60 s jitter
+  WS_IDLE_CLOSE           600 s
+  EVENT_REPLAY_WINDOW     120 s
+  ESCALATION_MAX_MINUTES  360 (require_exit cap, §11)
+  SETUP_SAS_DIGITS        6 (decimal, on the display + CLI, §8.5)
+  SETUP_WINDOW            60 s
+  BACKUP_RETENTION        7 daily snapshots (D1)
+
+  Primitive availability:
+    AES-256-GCM    P4/S3 hardware (mbedTLS); C61 software — volume is
+                   a few hundred KB/day, cost ~zero; WebCrypto on
+                   phones; server does no crypto (relay only).
+    SHA/HMAC/HKDF  hardware on S3/P4; software fine on C61.
+    Argon2id       phones + CLI ONLY. Never on the clock, never on
+                   the server.
+    X25519         setup channel only, one-shot, software everywhere.
+    Constant-time  Workers: node:crypto timingSafeEqual or WebCrypto
+    u32x8 compare   double-HMAC. Never plain ==.
+
+3. KEY HIERARCHY AND DERIVATION
+--------------------------------------------------------------------------------
+  PASSWORD (>=40 chars, human-held, never stored anywhere)
+      |
+      |  KEK = KDF(PASSWORD, salt)        // argon2id m=65536,t=3,p=1
+      v
+    KEK --unwraps--> AES1 (32B random master; wrap in config; provisioned
+      |                 to the clock's CRYPTO OWNER over the setup
+      |                 channel §8.5 — the C61 in production, the whole
+      |                 chip on the S3 prototype; never leaves devices
+      |                 except wrapped)
+      |
+      |  HKDF-SHA256(ikm = AES1, salt = "", info = "clock-v5/<domain>")
+      v
+    K_data      info "clock-v5/K_data"       all row encryption
+    K_c2u       info "clock-v5/K_c2u"        WS radar frames
+    AUTH_UI     info "clock-v5/AUTH_UI"      bearer, phone + CLI
+    AUTH_CLOCK  info "clock-v5/AUTH_CLOCK"   bearer, clock (engine)
+
+Rules:
+  * KEK exists only transiently while unwrapping AES1. Never persisted,
+    never transmitted.
+  * AES1 is long-lived; compromise procedure is §15 Type B.
+  * AUTH_* live in the config private column (capability handles, not
+    content — the server gates on them but reads nothing with them).
+    With the deploy-time ADMIN_SECRET (Worker env), they are the only
+    secrets outside user devices.
+  * Key epoch: config carries ep (u32, clear). Every envelope binds it
+    (§6); the server rejects row PUTs whose ep != config ep (§9).
+    Clients MUST read /config at every unlock and every sync session.
+  * Key ledger (canonical):
+      C61 NVS (production) : AES1, AUTH_CLOCK — cleartext, accepted
+                             posture (§0); K_data/K_c2u derived in RAM
+      S3 NVS (prototype)   : AES1, AUTH_CLOCK (monolithic — the S3 IS
+                             its own crypto owner)
+      P4                   : NO key material; plaintext row cache only
+      phone Keystore       : K_data, K_c2u, AUTH_UI (cached after
+                             unlock; invalidated when /config ep moves)
+      DO config            : wrap(KEK, AES1), kdf params, ep, tokens
+      Worker logs          : nothing, ever
+  * Phones derive at unlock: GET /config -> KEK -> AES1 -> subkeys.
+    The clock's engine derives at boot from its NVS.
+
+4. AUTHENTICATION AND THE SILENT DROP
+--------------------------------------------------------------------------------
+  * Every HTTP request (except /bootstrap, /bootstrap/rewrap,
+    /bootstrap/tokens, which use ADMIN_SECRET) carries
+    "Authorization: Bearer <hex64>" — AUTH_UI or AUTH_CLOCK.
+  * The WS upgrade carries the same header; connection class is bound
+    to the bearer at upgrade (§10).
+  * SILENT DROP (L3): any request failing the bearer gate -> HTTP 404,
+    Content-Length: 0, no body, no WWW-Authenticate, no cache headers.
+    Applies to missing/unknown/disabled tokens, wrong-secret admin
+    routes, and unknown routes (naturally).
+  * Server-side comparison is constant-time over the hex-decoded 32
+    bytes (timingSafeEqual or double-HMAC — never plain ==).
+  * Token rotation: without re-key via PUT /bootstrap/tokens (§8.4);
+    with re-key as part of §15 Type B.
+
+5. ENCODING AND ERROR POLICY
+--------------------------------------------------------------------------------
+  * Bodies are UTF-8 JSON. Ciphertext fields base64 (standard, padded).
+    Hex fields lowercase.
+  * Authenticated but malformed       -> 400 {"error":"<short string>"}.
+  * Authenticated, stale epoch (row PUT ep != config ep)
+                                      -> 400 {"error":"stale_epoch"};
+                                        client refetches /config,
+                                        re-derives if needed, retries.
+  * Authenticated, capability violation (e.g. a clock-class PUT)
+                                      -> 403, empty body.
+  * Authenticated, missing resource  -> 404 {"error":"not_found"}.
+    NOTE the asymmetry: this 404 has a body; the unauthenticated 404
+    is empty. Clients MUST NOT conflate the two, and no response ever
+    explains WHICH gate failed (L3); the CLI's --explain reproduces
+    the gate logic locally.
+  * Authenticated, over rate (§16)    -> 429 {"error":"rate"} with
+    "Retry-After: 1". Clients pace and treat 429 as backoff, never
+    failure.
+  * Unspecified JSON fields are ignored (forward compatibility).
+  * All timestamps are Unix seconds u32 UTC.
+
+6. ROW ENVELOPE
+--------------------------------------------------------------------------------
+A row is the single unit of application state. One envelope format for
+every row type; the server is type-blind.
+
+  Envelope (all fields clear to the server):
+    id      text    globally unique; namespaced (§11-§13); ASCII,
+                    1..64 chars, charset [a-z0-9:-]
+    ver     u32     monotone per row, first value 1
+    ep      u32     key epoch (§3); must equal config ep on write
+    nonce   12B     random per write
+    ct      bytes   AES-256-GCM(K_data, nonce, plaintext, AAD)
+
+  Encryption:
+    key  = K_data (of the envelope's epoch)
+    AAD  = u8(len(id)) || ASCII(id) || u32be(ver) || u32be(ep)
+    plaintext = payload JSON
+
+  Rules:
+  * The server stores/returns envelopes verbatim; it compares ver and
+    ep (clear) and reads nothing else.
+  * nonce MUST be fresh per write (random 12B); reuse under the same
+    key is forbidden.
+  * ct length is observable metadata; at these payload sizes it is
+    accepted residual leakage (passive model, T1).
+  * ct <= ROW_CT_MAX. Larger payloads are illegal.
+  * The server maintains maxver(id) >= the ver of any envelope it ever
+    accepted; the mark SURVIVES DELETE. A PUT is considered only if
+    incoming.ver > maxver(id). Same-id delete->recreate can never let
+    a stale envelope win RMW.
+
+7. SERVER STORAGE
+--------------------------------------------------------------------------------
+  Durable Object (primary, SQLite-backed):
+    rows    ( id TEXT PRIMARY KEY, ver INTEGER NOT NULL,
+              ep INTEGER NOT NULL, nonce BLOB NOT NULL,
+              ct BLOB NOT NULL, updated_at INTEGER NOT NULL )
+    maxver  ( id TEXT PRIMARY KEY, maxver INTEGER NOT NULL )
+              ver high-water marks; survive DELETE; one row per id
+              ever seen; backed up to D1
+    config  ( singleton; clear TEXT params + PRIVATE column )
+              private: AUTH_UI, AUTH_CLOCK
+              clear:   kdf, kdf_params, salt, wrapped, ep, ver
+
+  D1 (backup target only, daily cron §14):
+    backup        ( day TEXT, id TEXT, ver INTEGER, ep INTEGER,
+                    nonce BLOB, ct BLOB )
+    maxver_backup ( day TEXT, id TEXT, maxver INTEGER )
+    config_backup ( day TEXT, clear params, private column )
+
+  Capacity: ~100 live rows at full working set (1 config + 12 alarms +
+  23 calendar buckets + 64 todos) + maxver marks — a few hundred KB in
+  DO SQLite, forever. No R2, no blob store, no staged set.
+
+8. ENDPOINTS: BOOTSTRAP AND CONFIG
+--------------------------------------------------------------------------------
+  8.1  PUT /bootstrap
+    Auth: Bearer <ADMIN_SECRET> (Worker env secret, set at deploy;
+    rotate via wrangler).
+    Body:
+      { "kdf":        "argon2id",
+        "kdf_params": { "m_kib":65536, "t":3, "p":1 },
+        "salt":       "<hex32>",
+        "wrapped":    "<b64, 60B = 12B nonce || 32B ct || 16B tag of
+                       AES1 under KEK, AAD = ASCII("boot")>",
+        "auth_ui":    "<hex64>",
+        "auth_clock": "<hex64>" }
+    Semantics: config empty -> create, ep=1, 200 {"ver":1,"ep":1}.
+    Config exists -> 409 {"error":"exists"}; re-bootstrap requires
+    ADMIN_SECRET + {"force":true} and DESTRUCTIVELY wipes rows +
+    maxver + resets ep to 1. Wrong secret -> EMPTY 404. kdf "pbkdf2"
+    with iters >= 600000 accepted for migration read-compat only.
+    The CLI performs bootstrap; it generates salt, AES1, subkeys,
+    AUTH_*.
+
+  8.2  GET /config
+    Auth: either. Returns clear params only:
+      { "kdf":..., "kdf_params":{...}, "salt":"<hex32>",
+        "wrapped":"<b60B>", "ep":N, "ver":N }
+    The private column is never returned. Clients MUST fetch at every
+    unlock and every sync-session start (ep is the write authority).
+
+  8.3  PUT /bootstrap/rewrap
+    Auth: ADMIN_SECRET. Body:
+      { "wrapped":"<b64 60B>", "salt":"<hex32>",     // optional
+        "kdf":"argon2id", "kdf_params":{...} }        // optional
+    Atomically replaces the wrapped AES1 blob (and salt/KDF params if
+    present); bumps config ver; touches nothing else. This is Type A
+    rotation (§15). 200 {}; wrong secret -> empty 404.
+
+  8.4  PUT /bootstrap/tokens
+    Auth: ADMIN_SECRET. Body (at least one field):
+      { "auth_ui":"<hex64>", "auth_clock":"<hex64>" }
+    Atomically replaces the named tokens; bumps config ver; touches
+    nothing else. Non-destructive revocation of a lost phone or a lost
+    clock WITHOUT a re-key. 200 {}; wrong secret -> empty 404; no
+    fields -> 400.
+
+  8.5  SETUP CHANNEL (AES1 provisioning)
+    Used at bootstrap and at Type B step 5. Transport: SoftAP or BLE
+    on the CRYPTO OWNER's radio (the C61 in production — its radio is
+    the provisioning radio; the whole chip on the S3 prototype).
+    Channel open <= SETUP_WINDOW:
+      1. CLI and clock each generate an ephemeral X25519 keypair;
+         exchange publics.
+      2. K_setup = HKDF-SHA256(ikm = X25519(shared), salt = "",
+         info = "clock-v5/setup").
+      3. SAS = first 4 bytes of HMAC-SHA256(K_setup, "sas") as 6
+         zero-padded decimal digits, displayed on BOTH the clock's
+         screen and the CLI; the user confirms they match. (In the
+         split clock the engine relays the digits to the P4 display
+         over the bus; the P4 shows them, the engine holds the secret.)
+      4. CLI sends { "aes1":"<b64 32B>", "auth_clock":"<hex64>" }
+         sealed as AES-256-GCM(K_setup, fresh 12B nonce, payload,
+         AAD = "setup").
+      5. The crypto owner persists AES1 + AUTH_CLOCK to its NVS and
+         closes the channel. The P4 never sees either value.
+    Device posture: no Secure Boot, no flash encryption, no NVS
+    encryption. AES1 and AUTH_CLOCK reside in NVS in the clear; the
+    accepted residual is that physical possession yields AES1. The
+    operative surface is the network path, which T1-T4 cover;
+    recovery is §8.4 + §15. Compensating control for code integrity:
+    OTA images carry an Ed25519 signature verified against a public
+    key baked into firmware — with no Secure Boot this is the ONLY
+    code-integrity gate, and it is not optional (§18.4).
+
+9. ENDPOINTS: ROW SYNC
+--------------------------------------------------------------------------------
+  GET /rows
+    Auth: either. Manifest (clear metadata only):
+      { "rows": [ {"id":"...", "ver":N, "ep":N}, ... ] }
+    Excludes the config row.
+
+  GET /rows/{id}
+    Auth: either. 200 -> full envelope:
+      { "id":"...", "ver":N, "ep":N, "nonce":"<b64>", "ct":"<b64>" }
+    Missing -> 404 {"error":"not_found"}.
+
+  PUT /rows/{id}
+    Auth: AUTH_UI ONLY. The clock never writes rows, never has, and
+    in the split architecture physically cannot (the engine holds
+    AUTH_CLOCK, which this route rejects by class).
+    Body: { "ver":N, "ep":N, "nonce":"<b64>", "ct":"<b64>" }
+    Arbitration:
+      ep != config ep      -> 400 {"error":"stale_epoch"}
+      incoming.ver > maxver -> accept, store, maxver := incoming.ver,
+                               200 + stored envelope
+      incoming.ver <= maxver -> silent-as-rebase:
+                               row live   : 200 + current envelope
+                               row absent : 200 + {"id":...,
+                                           "ver":maxver,"deleted":true}
+    On mismatch, clients rebase (re-read, re-apply, re-send with
+    ver = returned ver + 1).
+    ct > ROW_CT_MAX -> 400. Rate: ROW_WRITE_RATE_MAX -> 429.
+
+  DELETE /rows/{id}?ver=N        // ver REQUIRED (writer's last-seen)
+    Auth: AUTH_UI ONLY.
+      id absent        -> 200 {} (idempotent)
+      stored.ver == N  -> delete; maxver(id) remains as the floor; 200
+      stored.ver != N  -> 200 + current envelope (rebase; client
+                          re-reads, re-decides, re-deletes)
+    Used for calendar bucket rotation and todo roll-off. Corrections
+    to live rows SHOULD be ver+1 rewrites, not delete+recreate.
+
+  notes
+  * No table endpoints; ids carry the namespace; the store is flat.
+    Trusted server-side merge logic is exactly: compare ver, compare
+    ep. Nothing else, ever.
+  * Row count is bounded by client discipline (§11-§13 caps).
+
+10. WEBSOCKET RADAR
+--------------------------------------------------------------------------------
+  GET /ws  (Upgrade)
+    Auth: AUTH_UI or AUTH_CLOCK on the upgrade; class bound at
+    upgrade and enforced for frame origin below. DO websocket with
+    HIBERNATION: wakes on frame, relays, sleeps. No frame storage, no
+    delivery guarantee; rows are truth, WS is a nudge.
+
+  Frame (binary):
+    kind    u8      0x01 = status, 0x02 = event
+    ts      u32     Unix seconds
+    nonce   12B
+    ct      AES-256-GCM(K_c2u, nonce, plaintext,
+                       AAD = ASCII("ws") || u8(kind) || u32be(ts))
+    The header (kind, ts) is INSIDE the AAD: the replay window rejects
+    on authenticated data.
+
+  status plaintext (JSON, both directions, fields optional/null):
+    { "src":"clock"|"ui", "battery":u8|null, "charging":bool|null,
+      "state":"present"|"away"|"night"|null,
+      "missed":["alm:{uuid}", ...] }
+    clock sends battery/charging/state/missed; ui sends state.
+    Status frames are advisory; replaying one is harmless.
+
+  event plaintext (JSON):
+    ring        { "event":"ring",       "alm":"alm:{uuid}",
+                  "date":"YYYY-MM-DD",  "occ":"<hex16>" }
+    silenced    { "event":"silenced",   "alm":"alm:{uuid}",
+                  "occ":"<hex16>" }
+    snoozed     { "event":"snoozed",    "alm":"alm:{uuid}",
+                  "occ":"<hex16>" }
+    exit_proof  { "event":"exit_proof", "alm":"alm:{uuid}",
+                  "date":"YYYY-MM-DD",  "occ":"<hex16>" }
+
+    occ = hex16( HMAC-SHA256(K_c2u, ASCII("occ:") || alm_id || ":"
+              || YYYY-MM-DD)[0:8] )
+    Stateless: folds in the date, so a proof captured one day is
+    invalid for any later occurrence of the same weekly alarm. The UI
+    derives occ from the alarm row + its home-TZ date even if it never
+    received the ring frame (WS is lossy by design).
+
+  Direction rules (server-enforced by connection class):
+    clock -> ui  : ring, silenced, snoozed
+    ui -> clock  : exit_proof
+    A DO MUST NOT relay a frame to its own origin class, and MUST NOT
+    let a clock-class connection originate exit_proof.
+  Replay: reject |now - ts| > EVENT_REPLAY_WINDOW on the AUTHENTICATED
+    ts; exit_proof additionally requires occ == the outstanding
+    occurrence (§11).
+
+  Keepalive: client ping every WS_PING_INTERVAL (+-jitter); server
+    closes idle after WS_IDLE_CLOSE; clients reconnect with jittered
+    backoff 30s -> 600s.
+
+11. ROW TYPE: ALARMS
+--------------------------------------------------------------------------------
+  id          "alm:{uuid4}"        cap 12 (client-enforced; oldest
+                                   disabled row evicted by the phone)
+  writer      AUTH_UI (Clock fork / CLI)
+  reader      clock (caches >=14 days ahead; L4 offline authority)
+  payload     JSON:
+    { "kind":"weekly"|"once",
+      "days": 0..127,             // weekly: bit0=Mon .. bit6=Sun
+      "date": "YYYY-MM-DD",       // once only
+      "hh": H, "mm": M,           // CLIENT-enforced floor 05:00
+      "label": "text",
+      "enabled": bool,
+      "require_exit": bool }
+
+  Semantics:
+  * weekly fires on masked weekdays; once fires on date and is then
+    self-suppressed, two-layered:
+      - phone sets enabled=false after the ring event;
+      - the ALARM ENGINE persists last_fired(alm_id) = date at fire
+        time and suppresses while date <= last_fired. Survives reboot.
+  * 05:00 floor is a client convention; a decrypted alarm with
+    hh < 5 is treated as corrupted and ignored.
+  * require_exit=true: escalation ring every 5 min until a valid
+    exit_proof (occ match, §10). Local dismiss-at-clock is NOT
+    honored. ESCALATION CAP: if no valid proof within
+    ESCALATION_MAX_MINUTES (360) of first ring, the clock stops,
+    records the miss, and reports it in the WS status ("missed").
+    require_exit=false rows dismiss at the clock normally.
+  * Trigger authority is ALWAYS the alarm engine (L4). Ring/silenced/
+    snoozed flow back as clock events (WS only — never row writes).
+  * Clock time: the engine NTP-syncs when online (weekly duty),
+    scheduling authority stays local between syncs, display shows
+    sync state.
+
+12. ROW TYPE: CALENDAR BUCKETS
+--------------------------------------------------------------------------------
+  id          "cal:{yyyymmdd}"     sliding window of 23 live buckets
+                                   [today-1 .. today+21]
+  writer      AUTH_UI, two writers: DAVx5 fork and trudido fork
+  reader      clock (renders today + next 7 days from cache)
+  payload     JSON:
+    { "events": [
+        { "id":"d:{uuid}"|"t:{uuid}",   // ownership prefix, immutable
+          "date":"YYYY-MM-DD",
+          "hh":H, "mm":M,
+          "title":"text",
+          "priority":u8 }               // 0 = highest
+      ] }
+
+  * Ownership: a writer creates/edits ONLY its own prefix's entries;
+    the daily RMW is a union over both prefixes.
+  * Window timezone: all UI writers compute "today" in the user's
+    fixed HOME timezone (configured identically on every writer).
+  * RMW: accepted iff incoming.ver > maxver; otherwise rebase onto
+    the returned union. Rotation DELETEs are ver-conditioned (§9).
+  * Capacity: <=16 events per bucket-day; a writer over cap drops ITS
+    OWN lowest-priority entries and surfaces the drop in its UI.
+  * The clock never writes calendar rows.
+
+13. ROW TYPE: TODOS
+--------------------------------------------------------------------------------
+  id          "todo:{uuid4}"       cap 64 (client-enforced)
+  writer      AUTH_UI (trudido fork only)
+  reader      clock (read-only render), other UI clients
+  payload     JSON:
+    { "text":"...", "done": bool, "done_at": u32|null, "pri": u8 }
+
+  Working set (client-enforced): sync set = done=false, PLUS done=true
+    with done_at within the last 7 days. Older completed todos roll
+    off via ver-conditioned DELETE; Hive (local truth) retains them.
+  * Hive is the source of truth; cloud rows are a mirror.
+  * Conflicts: last-writer-wins per row id via ver; re-read before
+    local mutation; divergence window is one sync cycle.
+  * The clock does not complete todos (render-only).
+
+14. BACKUP AND RESTORE
+--------------------------------------------------------------------------------
+  Cron (Worker scheduled, daily 03:00 UTC):
+    1. copy DO rows -> D1 backup(day)
+    2. copy maxver  -> D1 maxver_backup(day)
+    3. copy config (clear + private) -> D1 config_backup(day)
+    4. prune all three older than BACKUP_RETENTION (7 days)
+  Backup volume: ~100 rows/day at full working set.
+
+  Restore (CLI drill, M6 exit criterion):
+    force-bootstrap (wipes rows + maxver; ep resets) -> set config ep
+    to the snapshot's ep -> PUT /rows/* envelopes verbatim (ver, ep
+    preserved) -> clients re-sync. State, not secrets: everything
+    decryptable already lives under PASSWORD-derived keys.
+
+15. KEY ROTATION
+--------------------------------------------------------------------------------
+  Type A — PASSWORD change (routine):
+    new salt, KEK' = KDF(new PASSWORD, salt'), re-wrap AES1 under
+    KEK'; CLI calls PUT /bootstrap/rewrap (§8.3) — atomic, bumps
+    config ver, touches no rows. No re-encryption anywhere. Clock
+    NVS untouched (AES1 unchanged). Clients re-unlock.
+
+  Type B — AES1 compromise (rare). ep' = ep + 1 throughout:
+    1. QUIET (advisory): no UI sessions unlocked during the window.
+       Any stale-epoch write is rejected at the ep gate on commit.
+    2. CLI generates AES1' (ep'), derives K_*', re-reads and
+       re-encrypts EVERY row (fresh nonce, ver + 1, ep'), PUTs all.
+    3. Rotate AUTH_UI' / AUTH_CLOCK' (or separately any time, §8.4).
+    4. Commit config (new wrapped 60B, salt optional, ep', ver bump).
+    5. Re-provision the crypto owner (C61 in production, whole chip
+       on the S3) over the setup channel (§8.5); phones re-derive at
+       next unlock (they see ep move in /config).
+  Worst case: a few hundred small rows re-encrypted. Minutes.
+
+16. CAPS AND RATE LIMITS
+--------------------------------------------------------------------------------
+  Server-enforced (visible in clear):
+    row ct            <= 64KiB
+    row PUT ep        == config ep (else 400 stale_epoch)
+    row PUT ver       >  maxver(id) (else silent rebase)
+    row write rate    <= 120/min per principal -> 429
+    unauthenticated   -> empty 404 (silent drop)
+  Client-enforced:
+    alarms <= 12, floor 05:00, escalation cap 360 min
+    calendar 23 buckets, <=16 events/day, prefix ownership, home TZ
+    todos <= 64, working set = open + 7-day done
+    WS ping 300s +-60s, backoff 30->600s
+  Rationale: caps that map to real budgets (free tier, DO writes) are
+  wire law; everything else is client discipline.
+
+17. VERSIONING AND COMPATIBILITY
+--------------------------------------------------------------------------------
+  * This document is protocol version 5.0. GET /version (auth:
+    either) returns { "proto":"5.0" } — clear, metadata only.
+  * Additive evolution bumps the MINOR (5.1): new optional fields,
+    new row types, new routes. Clients MUST ignore unknown JSON
+    fields and unknown frame fields.
+  * Breaking changes bump MAJOR. 5.0 is breaking vs v4.x (photo rows
+    and routes removed; key domain strings re-versioned). Migration
+    from any v4 deployment: DELETE all P* rows, then re-bootstrap
+    (domain strings changed, so keys re-derive). If nothing is
+    deployed: bootstrap fresh at 5.0 and skip this.
+  * Clients advertise nothing; the server is version-blind beyond
+    /version.
+  * Rule of thumb kept: if a change cannot be explained in one
+    paragraph as "more opaque bytes, same trust model", it does not
+    go into a minor version.
+
+18. CLOCK DEVICE ARCHITECTURE (non-wire, canonical)
+--------------------------------------------------------------------------------
+  18.1 Two shapes, one protocol
+    S3 prototype  : monolithic. One chip owns keys, network, crypto,
+                    display, alarms. The S3 IS its own crypto owner.
+    P4 + C61      : split. The server cannot tell them apart — this
+                    section is device law, not wire law.
+
+  18.2 C61 — network + crypto engine
+    Owns: LWIP + mbedTLS, TLS to the Worker, HTTP GETs (/config,
+    /rows, /rows/{id}), WS client + keepalive, AES-256-GCM on rows
+    and frames (software — free at this volume), SNTP, the setup
+    channel (§8.5, its own radio), OTA downloads, ep/maxver client
+    logic, backoff/reconnect.
+    Holds: AES1 + AUTH_CLOCK in NVS (cleartext, accepted posture),
+    K_data/K_c2u derived in RAM. NEVER exports key material or the
+    token across the bus. Its bearer class has no write verbs, so
+    even a fully compromised engine cannot write rows.
+    esp_hosted is NOT used — the engine is a standalone protocol
+    client, not a remote WiFi driver.
+
+  18.3 P4 — display + alarm application
+    Owns: display/LVGL/heavy computation, the alarm engine (fires
+    from a LOCAL PLAINTEXT row cache — L4: alarms work with the
+    engine dead or unpowered; boot is instant from cache), presence
+    sensing, battery/charging telemetry, the user interaction that
+    triggers exit_proof (relayed to the engine to seal and send).
+    Holds: NO keys, NO network code, NO crypto code. Every cycle
+    belongs to the display.
+
+  18.4 Bus and OTA
+    RPC: versioned framed messages over UART (>= 2 Mbaud; SDIO for
+    headroom). Sketch:
+      engine -> app : CONFIG_VER(ep), ROWS_BATCH (plaintext rows),
+                      EVENT(ring/silenced/snoozed), PRESENCE, TIME,
+                      NET_STATE(up/down, rssi), OTA_BLOCK(img, off),
+                      SAS_SHOW(digits)
+      app -> engine : ROWS_ACK, TELEMETRY(batt, charging, state),
+                      EXIT_PROOF(alm, date), OTA_BEGIN/COMMIT,
+                      SAS_CONFIRM(ok)
+    OTA trust flow: the engine downloads; the APP verifies the
+    Ed25519 signature against its baked-in public key and writes both
+    images — including reflashing the engine (esp_serial_flasher).
+    The application chip is the root of update authority; the network
+    chip is a courier. With no Secure Boot this signature is the only
+    code-integrity gate; it is not optional.
+    Failure rules: the alarm path never blocks on the engine (cache-
+    first; the engine only updates the cache). Engine resets are
+    invisible to the display. The app may watchdog-reflash the engine.
+
+  18.5 Posture (accepted residuals)
+    Physical possession yields AES1 (cleartext NVS, no Secure Boot) —
+    out of scope by standing decision; recovery is §8.4 + §15.
+    Compromise of P4 firmware yields row content (it is displayed
+    anyway) but NOT AUTH_CLOCK — the engine never exports it.
+    Compromise of the engine yields AUTH_CLOCK — rotate via §8.4.
+    The bus is on-board and unauthenticated — physical, out of scope.
+
+========================================
