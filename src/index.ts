@@ -19,6 +19,26 @@ export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
 
+    // CORS (browser clients — the webui is a DIFFERENT origin from this
+    // worker). Auth is the hex64 bearer in the Authorization header
+    // (§4) — never cookies — so a wildcard Allow-Origin grants nothing
+    // to unauthenticated origins: a browser page can still only read
+    // what a valid bearer authorizes, and it never HAS one (keys are
+    // derived in the client from the invite; the bearer never rides a
+    // cookie or a URL). Browsers require a 2xx with the CORS headers
+    // for the preflight; the node/OkHttp clients never send OPTIONS.
+    if (request.method === "OPTIONS") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, PUT, DELETE, OPTIONS",
+          "Access-Control-Allow-Headers": "Authorization, Content-Type",
+          "Access-Control-Max-Age": "86400",
+        },
+      });
+    }
+
     // /internal/* is reachable ONLY through the STORE Durable Object
     // binding, which is same-Worker-internal and not internet-routable:
     // every external request enters THIS handler, and we refuse the whole
@@ -44,7 +64,13 @@ export default {
       // body semantics.
     }
 
-    return env.STORE.get(env.STORE.idFromName("main")).fetch(request);
+    // Every response carries the CORS grant (the browser only exposes
+    // cross-origin bodies on responses with the header; without it the
+    // webui cannot read /config even with a valid bearer).
+    const res = await env.STORE.get(env.STORE.idFromName("main")).fetch(request);
+    const out = new Response(res.body, res);
+    out.headers.set("Access-Control-Allow-Origin", "*");
+    return out;
   },
 
   async scheduled(
