@@ -135,6 +135,27 @@ admin gate); with them, and if the sibling `sh-clock/client` repo checks out
 (best-effort step — it must be readable by the runner), the full
 authenticated suite runs.
 
+## Live results
+
+First full run against production, 2026-12-30 (commit these files landed in):
+
+| run | result | notes |
+|---|---|---|
+| `--fast` | **102 PASS / 0 FAIL** | everything except the idle hold |
+| default (full) | **106 PASS / 0 FAIL** (~20 min) | incl. idle close: BOTH idle sockets closed by the server, code 1000 `"idle"`, after **1145s** idle (see the note on the sweep below) |
+| `--destructive` | **128 PASS / 0 FAIL** (~4 min) | full §8 lifecycle; original config + all rows restored byte-identically; the saved invite still unlocks |
+
+Measured §16 live: the 429 fired after 110 hammer attempts on top of ~10
+earlier writes in the same minute window — exactly the 120/min budget.
+
+Measured idle close: WS_IDLE_CLOSE is 600s, but the DO sweep reschedules
+itself `now + 600s` while any socket is live and its first pass at exactly
++600.000s misses the strict `idle > 600s` comparison — so idle sockets are
+closed in `(600s, ~1200s]`, with ~1145s observed. In-conformance with §10's
+"server closes idle after WS_IDLE_CLOSE" (and irrelevant to live clients,
+which ping every 300s), but worth knowing: a 610s hold is NOT enough to
+observe the close.
+
 ## Not covered (and why)
 
 - **§14 daily D1 backup**: production cron triggers cannot be fired on
