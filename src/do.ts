@@ -626,7 +626,23 @@ export class Store extends DurableObject<Env> {
   }
 
   private async ensureIdleAlarm(): Promise<void> {
-    const target = Date.now() + WS_IDLE_CLOSE_MS;
+    // Arm at the EARLIEST live-socket deadline (never later than an
+    // already-set alarm). S51 live-conformance finding: the old
+    // now+600 scheduling let the first sweep (which fires exactly at
+    // the upgrade deadline) miss the strict > check and re-arm at
+    // now+600 again — idle sockets actually closed in (600, 1200]s
+    // instead of ~600s. §10's letter was met; this makes the letter
+    // and the timing agree.
+    let target = Date.now() + WS_IDLE_CLOSE_MS;
+    for (const ws of this.ctx.getWebSockets()) {
+      const auto = this.ctx.getWebSocketAutoResponseTimestamp(ws);
+      const att = parseAttachment(ws.deserializeAttachment());
+      const lastSeen = Math.max(auto?.getTime() ?? 0, att?.lastSeen ?? 0);
+      const due = lastSeen + WS_IDLE_CLOSE_MS;
+      if (due < target) {
+        target = due;
+      }
+    }
     const cur = await this.ctx.storage.getAlarm();
     if (cur === null || cur > target) {
       await this.ctx.storage.setAlarm(target);
@@ -696,7 +712,9 @@ export class Store extends DurableObject<Env> {
       const auto = this.ctx.getWebSocketAutoResponseTimestamp(ws);
       const att = parseAttachment(ws.deserializeAttachment());
       const lastSeen = Math.max(auto?.getTime() ?? 0, att?.lastSeen ?? 0);
-      if (now - lastSeen > WS_IDLE_CLOSE_MS) {
+      // >= : an alarm armed AT the deadline closes AT the deadline
+      // (the first sweep fires exactly on the upgrade deadline).
+      if (now - lastSeen >= WS_IDLE_CLOSE_MS) {
         try {
           ws.close(1000, "idle");
         } catch {
@@ -707,7 +725,7 @@ export class Store extends DurableObject<Env> {
       }
     }
     if (live) {
-      await this.ctx.storage.setAlarm(now + WS_IDLE_CLOSE_MS);
+      await this.ensureIdleAlarm();
     }
   }
 }
