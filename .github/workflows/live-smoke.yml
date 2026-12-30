@@ -1,0 +1,61 @@
+name: Live smoke (production worker)
+# Manual-only conformance smoke against the DEPLOYED worker
+# (scripts/live/live-test.mjs --fast). Never runs on push; never destructive.
+#
+# The OWNER must add repo secrets (Settings -> Secrets and variables ->
+# Actions) before this does anything:
+#   LIVE_API_BASE        e.g. https://api.sh-clock.workers.dev   (required)
+#   LIVE_ADMIN_SECRET    the deploy-time admin secret            (required)
+#   LIVE_INVITE_JSON     the §8.6 invite JSON for the live config (optional)
+#   LIVE_INVITE_PASSWORD the invite's unlock password             (optional)
+# Without LIVE_API_BASE + LIVE_ADMIN_SECRET the job skips with a notice.
+# Without the invite secrets it runs the unauthenticated subset only
+# (silent drop, CORS, /internal/*, admin gate). The full authenticated
+# suite additionally needs the sibling sh-clock/client repo (for its
+# lib/crypto.js) to be readable by the runner — the checkout below is
+# best-effort and the run degrades to the subset if it fails.
+# NO secrets live in this repo, ever.
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  live-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout clock-server
+        uses: actions/checkout@v4
+        with:
+          path: clock-server
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Checkout the client repo (crypto lib; best effort)
+        uses: actions/checkout@v4
+        with:
+          repository: sh-clock/client
+          path: client
+        continue-on-error: true
+
+      - name: Gate on live secrets
+        id: gate
+        env:
+          LIVE_API_BASE: ${{ secrets.LIVE_API_BASE }}
+          LIVE_ADMIN_SECRET: ${{ secrets.LIVE_ADMIN_SECRET }}
+        run: |
+          if [ -z "$LIVE_API_BASE" ] || [ -z "$LIVE_ADMIN_SECRET" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Live secrets not configured (LIVE_API_BASE / LIVE_ADMIN_SECRET) — skipping live smoke. See scripts/live/README.md."
+          fi
+
+      - name: Run live conformance smoke
+        if: steps.gate.outputs.skip != 'true'
+        env:
+          LIVE_API_BASE: ${{ secrets.LIVE_API_BASE }}
+          LIVE_ADMIN_SECRET: ${{ secrets.LIVE_ADMIN_SECRET }}
+          LIVE_INVITE_JSON: ${{ secrets.LIVE_INVITE_JSON }}
+          LIVE_PASSWORD: ${{ secrets.LIVE_INVITE_PASSWORD }}
+        run: node clock-server/scripts/live/live-test.mjs --fast

@@ -9,3 +9,13 @@ dist/
 # that file and test/fixtures.ts). If you ever need a REAL local secret,
 # override it outside git (e.g. `wrangler dev --var ADMIN_SECRET:<hex64>`)
 # rather than editing the committed file.
+
+# Live-test credentials — NEVER commit these (scripts/live/README.md).
+# The live suite reads them from env vars or from the owner's download/e2e
+# state dir OUTSIDE the repo; these patterns are a belt-and-braces guard so
+# an accidental copy into the tree can never be committed.
+ADMIN_SECRET.txt
+TEST_invite.json
+PASSWORD.txt
+scripts/live/.env*
+scripts/live/*.secret*

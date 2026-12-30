@@ -19,6 +19,17 @@ export default {
   async fetch(request: Request, env: Env, _ctx: ExecutionContext): Promise<Response> {
     const path = new URL(request.url).pathname;
 
+    // /internal/* is reachable ONLY through the STORE Durable Object
+    // binding, which is same-Worker-internal and not internet-routable:
+    // every external request enters THIS handler, and we refuse the whole
+    // /internal/ prefix before any forwarding. The sole caller of the DO's
+    // /internal/backup is our own scheduled() cron glue below, which
+    // carries no secret by design (the DO's admin routes are separately
+    // ADMIN_SECRET-gated; /internal/backup writes only to our own D1).
+    if (path === "/internal" || path.startsWith("/internal/")) {
+      return silent404();
+    }
+
     // CORS (browser clients — the webui is a DIFFERENT origin from this
     // worker). Auth is the hex64 bearer in the Authorization header
     // (§4) — never cookies — so a wildcard Allow-Origin grants nothing
@@ -37,17 +48,6 @@ export default {
           "Access-Control-Max-Age": "86400",
         },
       });
-    }
-
-    // /internal/* is reachable ONLY through the STORE Durable Object
-    // binding, which is same-Worker-internal and not internet-routable:
-    // every external request enters THIS handler, and we refuse the whole
-    // /internal/ prefix before any forwarding. The sole caller of the DO's
-    // /internal/backup is our own scheduled() cron glue below, which
-    // carries no secret by design (the DO's admin routes are separately
-    // ADMIN_SECRET-gated; /internal/backup writes only to our own D1).
-    if (path === "/internal" || path.startsWith("/internal/")) {
-      return silent404();
     }
 
     if (request.method === "PUT" && ADMIN_PUT_ROUTES.has(path)) {
