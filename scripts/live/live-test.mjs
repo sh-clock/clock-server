@@ -545,8 +545,9 @@ async function sectionWebsocket() {
  * §10 WS_IDLE_CLOSE live proof: two FRESH sockets, zero frames sent, hold
  * until the SERVER closes both. Expected: first sweep ~600s after the
  * earliest live socket; the sweep reschedules +600s while any socket is
- * live, so the close can land anywhere in (600s, ~1200s] — the harness
- * waits up to 1400s and records the actual elapsed time.
+ * live, so the close must land near 600s (the S52 fix arms the sweep
+ * at the earliest live-socket deadline); the harness waits up to 1400s
+ * and ASSERTS <= 700s, recording the actual elapsed time.
  */
 async function sectionIdleClose() {
   section('§10 WS_IDLE_CLOSE live proof — idle sockets closed by the server');
@@ -591,10 +592,17 @@ async function sectionIdleClose() {
   check('idle closes arrive with code 1000 ("idle")',
     a.closed && b.closed && a.code === 1000 && b.code === 1000,
     'codes: ui=' + a.code + '/' + JSON.stringify(a.reason) + ' clock=' + b.code + '/' + JSON.stringify(b.reason));
+  // S52 audit F3.2: the idle fix (>= close + earliest-deadline arming)
+  // must be PINNED — the pre-fix sweep closed in (600,1200]s (1145s
+  // observed). Anything later than 700s is a regression of the fix
+  // (alarm scheduling is allowed a small grace for DO wake latency).
+  check('idle close fires promptly (~600s, not the pre-fix 1145s sweep)',
+    a.closed && b.closed && a.elapsed <= 700_000 && b.elapsed <= 700_000,
+    'ui=' + secs(a.elapsed) + ' clock=' + secs(b.elapsed) + ' (bound: 700.0s)');
   info('ui socket closed by the server after ' + secs(a.elapsed) + ' idle (code ' + a.code + ' "' + a.reason + '")');
   info('clock socket closed by the server after ' + secs(b.elapsed) + ' idle (code ' + b.code + ' "' + b.reason + '")');
-  info('WS_IDLE_CLOSE is 600s; the DO sweep reschedules +600s while any socket is live, so a');
-  info('close anywhere in (600s, ~1200s] is the expected live behaviour — see README "idle-close hold".');
+  info('WS_IDLE_CLOSE is 600s; since the S52 fix the sweep arms at the earliest live-socket');
+  info('deadline and closes AT it — expected close is ~600-610s (the 700s check above pins it).');
 }
 
 // ------------------------------------------------------- destructive (§8)

@@ -34,7 +34,7 @@ node scripts/live/live-test.mjs --destructive  # + full §8 admin lifecycle (see
 
 `WS_IDLE_CLOSE` is 600s. A Durable-Object sweep closes sockets idle for
 **> 600s** and then reschedules itself +600s while any socket is live, so the
-close can land anywhere in `(600s, ~1200s]` after the sockets went idle; a
+close lands at ~600-610s after the sockets went idle (the S52 earliest-deadline fix; the suite asserts <= 700s); a
 single-interval close (~600-610s) happens only when the first alarm fires
 late. The harness therefore waits up to 1400s and records the actual elapsed
 time. Use `--fast` to skip it (it is skipped automatically in CI and in
@@ -151,7 +151,7 @@ earlier writes in the same minute window — exactly the 120/min budget.
 Measured idle close: WS_IDLE_CLOSE is 600s, but the DO sweep reschedules
 itself `now + 600s` while any socket is live and its first pass at exactly
 +600.000s misses the strict `idle > 600s` comparison — so idle sockets are
-closed in `(600s, ~1200s]`, with ~1145s observed. In-conformance with §10's
+closed in `(600s, ~1200s]` pre-fix (1145s observed), 610s after the S52 fix — pinned by the suite's 700s bound. Per §10's
 "server closes idle after WS_IDLE_CLOSE" (and irrelevant to live clients,
 which ping every 300s), but worth knowing: a 610s hold is NOT enough to
 observe the close.
