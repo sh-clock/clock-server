@@ -7,6 +7,7 @@
   "type": "module",
   "scripts": {
     "test": "vitest run",
+    "test:cli": "node --test scripts/cli/clock-cli.test.mjs",
     "deploy": "wrangler deploy",
     "typecheck": "tsc --noEmit"
   },

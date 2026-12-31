@@ -20,7 +20,7 @@
  * (never re-implemented) — the same single-source-of-truth rule as
  * scripts/live/live-test.mjs. X25519 (setup channel) comes from node:crypto
  * ("software everywhere", §2). QR rendering uses the vendored MIT
- * qrcode-generator (scripts/cli/vendor/qrcode.js, license header intact).
+ * qrcode-generator (scripts/cli/vendor/qrcode.cjs, license header intact).
  *
  * Output convention: machine-readable JSON (invite, config, rotated tokens)
  * goes to STDOUT so it can be redirected (`clock-cli ... > invite.json`);
@@ -183,8 +183,15 @@ export function loadClientCrypto() {
 
 /**
  * Unlock from a §8.6 invite (password or passwordless variant).
- * Returns { aes1, keys, uiHex, clockHex, kek } — CALLER MUST zeroize.
- * Cross-checks the derived AUTH_UI against invite.auth_ui (§8.6 flow).
+ * Returns { aes1, keys, uiHex, derivedUiHex, tokenConsistent, clockHex, kek }
+ * — CALLER MUST zeroize aes1/kek/keys.
+ *
+ * The BEARER is invite.auth_ui (the authoritative value the server holds);
+ * the derived AUTH_UI is cross-checked against it per §8.6. A mismatch is a
+ * LEGAL state — AUTH_UI rotated via §8.4, or kept during a `rekey
+ * --keep-tokens` — so it is surfaced as a warning, not an error. A wrong
+ * password instead fails the GCM unwrap (fatal), and a stale invite is
+ * caught by the server's silent 404 on the bearer.
  */
 async function unlockFromInvite(C, invite, password) {
   if (!invite || invite.v !== 1) throw new CliError('invite is not a v1 §8.6 invite JSON');
@@ -215,18 +222,13 @@ async function unlockFromInvite(C, invite, password) {
     }
   }
   const keys = await C.deriveSubkeys(aes1);
-  const uiHex = hex(keys.AUTH_UI);
-  if (uiHex !== String(invite.auth_ui).toLowerCase()) {
-    zero(aes1, kek, keys.K_data, keys.K_c2u, keys.AUTH_UI);
-    throw new CliError(
-      'invite unlock FAILED: derived AUTH_UI != invite.auth_ui ' +
-      '(wrong password, AUTH_UI rotated via §8.4, or the config was re-bootstrapped since this invite was made)',
-    );
-  }
+  const derivedUiHex = hex(keys.AUTH_UI);
+  const uiHex = String(invite.auth_ui).toLowerCase(); // authoritative bearer (§8.6/§8.4)
+  const tokenConsistent = derivedUiHex === uiHex;
   // The CLI is the provisioning/operator tool (§8.5 step 4 sends auth_clock),
   // so — unlike the phone client — it derives AUTH_CLOCK too.
   const clockHex = hex(await C.hkdf(aes1, C.DOMAIN('AUTH_CLOCK')));
-  return { aes1, kek, keys, uiHex, clockHex };
+  return { aes1, kek, keys, uiHex, derivedUiHex, tokenConsistent, clockHex };
 }
 
 /** Wrap AES1 under KEK: 60B = 12B nonce || ct || tag, AAD "boot" (§8.1). */
@@ -328,7 +330,7 @@ export async function sealSetupPayload(C, kSetup, { aes1, authClock, wifiSsid, w
 let _qrLib = null;
 function loadVendoredQr() {
   if (_qrLib) return _qrLib;
-  _qrLib = require2('./vendor/qrcode.js');
+  _qrLib = require2('./vendor/qrcode.cjs');
   return _qrLib;
 }
 
@@ -364,7 +366,7 @@ export function renderQrTerminal(text, { invert = false, quiet = 4 } = {}) {
         ? (chip === ' ' ? '█' : chip === '█' ? ' ' : chip === '▀' ? '▄' : '▀')
         : chip;
     }
-    lines.push(line.replace(/\s+$/, ''));
+    lines.push(line); // keep trailing blanks: they ARE the right quiet zone
   }
   return lines.join('\n');
 }
@@ -374,6 +376,10 @@ export function renderQrTerminal(text, { invert = false, quiet = 4 } = {}) {
 const VALUE_OPTS = new Set([
   'api-base', 'admin-secret', 'invite', 'new-password', 'confirm-sas',
   'ssid', 'wifi-pass', 'base', 'out',
+]);
+const KNOWN_FLAGS = new Set([
+  'force', 'qr', 'qr-invert', 'passwordless', 'rotate-ui', 'rotate-clock',
+  'keep-tokens', 'skip-undecryptable', 'help',
 ]);
 const COMMANDS = new Set([
   'bootstrap', 'config', 'rewrap', 'tokens', 'rekey', 'snapshot', 'restore',
@@ -412,6 +418,7 @@ export function parseArgs(argv) {
       opts[name] = val;
     } else {
       if (eq >= 0) throw new UsageError(`--${name} does not take a value`);
+      if (!KNOWN_FLAGS.has(name)) throw new UsageError(`unknown flag: --${name}`);
       flags.add(name);
     }
   }
@@ -482,9 +489,9 @@ function needInvite(creds) {
   }
 }
 
-/** Positional password (arg 0) with env/file fallback; validates >= 40 chars. */
-function resolvePassword(cmdArgs, creds) {
-  const pw = cmdArgs.positional[0] ?? creds.password;
+/** Positional password (default arg 0) with env/file fallback; validates >= 40 chars. */
+function resolvePassword(cmdArgs, creds, idx = 0) {
+  const pw = cmdArgs.positional[idx] ?? creds.password;
   if (!pw) {
     throw new UsageError('password required (positional, CLOCK_PASSWORD, or CLOCK_PASSWORD_FILE)');
   }
@@ -563,9 +570,12 @@ async function cmdConfig(parsed, creds) {
   const C = loadClientCrypto();
   const invite = needInvite(creds);
   const password = resolvePassword(parsed, creds);
-  const { aes1, kek, keys } = await unlockFromInvite(C, invite, password);
+  const { aes1, kek, keys, uiHex, tokenConsistent } = await unlockFromInvite(C, invite, password);
   zero(kek);
-  const cfg = await fetchConfig(creds.apiBase, hex(keys.AUTH_UI));
+  if (!tokenConsistent) {
+    log('note: the invite carries a rotated/kept AUTH_UI (§8.4 / rekey --keep-tokens) — using the invite\'s value as the bearer');
+  }
+  const cfg = await fetchConfig(creds.apiBase, uiHex);
   process.stdout.write(JSON.stringify(cfg, null, 2) + '\n');
   if (cfg.ep === invite.ep) {
     log(`ep check OK: config ep=${cfg.ep} == invite ep=${invite.ep}`);
@@ -589,9 +599,9 @@ async function cmdRewrap(parsed, creds) {
   if (newPassword !== undefined && newPassword.length < 40) {
     throw new UsageError('--new-password must be >= 40 characters (§2)');
   }
-  const { aes1, kek, keys } = await unlockFromInvite(C, invite, oldPassword);
+  const { aes1, kek, keys, uiHex } = await unlockFromInvite(C, invite, oldPassword);
   zero(kek);
-  const ui = hex(keys.AUTH_UI);
+  const ui = uiHex;
   const cfg = await fetchConfig(creds.apiBase, ui); // bearer sanity + current ep
 
   const newSalt = newPassword !== undefined ? rnd(16) : unhex(invite.salt);
@@ -660,9 +670,12 @@ async function cmdRekey(parsed, creds) {
   }
   const keepTokens = parsed.flags.has('keep-tokens');
 
-  const { aes1, kek, keys } = await unlockFromInvite(C, invite, oldPassword);
+  const { aes1, kek, keys, uiHex, tokenConsistent } = await unlockFromInvite(C, invite, oldPassword);
   zero(kek);
-  const ui = hex(keys.AUTH_UI);
+  const ui = uiHex;
+  if (!tokenConsistent) {
+    log('note: the invite carries a rotated/kept AUTH_UI (§8.4 / rekey --keep-tokens) — using the invite\'s value as the bearer');
+  }
   const cfg = await fetchConfig(creds.apiBase, ui);
   if (cfg.ep !== invite.ep) {
     log(`NOTE: invite ep=${invite.ep} but config ep=${cfg.ep} — using the SERVER's ep (write authority, §3)`);
@@ -763,7 +776,7 @@ async function cmdRekey(parsed, creds) {
 async function cmdSnapshot(parsed, creds) {
   const C = loadClientCrypto();
   const invite = needInvite(creds);
-  const password = resolvePassword(parsed, creds);
+  const password = resolvePassword(parsed, creds, 1); // <outFile> [password]
   const outFile = parsed.opts.out ?? parsed.positional[0];
   if (!outFile) throw new UsageError('snapshot needs an output file (positional or --out)');
   const { aes1, kek, keys, uiHex, clockHex } = await unlockFromInvite(C, invite, password);
@@ -980,9 +993,13 @@ async function cmdDumpInvite(parsed, creds) {
   if (!passwordless && password) {
     const C = loadClientCrypto();
     try {
-      const { aes1, kek, keys } = await unlockFromInvite(C, invite, password);
+      const { aes1, kek, keys, tokenConsistent } = await unlockFromInvite(C, invite, password);
       zero(kek, aes1, keys.K_data, keys.K_c2u, keys.AUTH_UI);
-      log('unlock check: OK — password unlocks the invite (derived AUTH_UI matches)');
+      log('unlock check: OK — the password unlocks this invite');
+      if (!tokenConsistent) {
+        log('note: derived AUTH_UI != the invite\'s token (AUTH_UI rotated §8.4, or kept at rekey) —');
+        log('      the invite\'s auth_ui is the bearer; derived AUTH_UI is not what the server holds');
+      }
     } catch (e) {
       log('unlock check: FAILED — ' + e.message);
     }

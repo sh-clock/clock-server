@@ -21,7 +21,7 @@
 
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -73,23 +73,33 @@ after(async () => {
 
 // ------------------------------------------------------------- helpers
 
-/** Spawn the CLI as a real child process with isolated credentials. */
+/**
+ * Spawn the CLI as a real child process with isolated credentials.
+ * ASYNC on purpose: the mock server lives in THIS process, so the event loop
+ * must keep running while the child talks to it (spawnSync would deadlock).
+ */
 function runCli(args, { env = {}, input = null } = {}) {
-  const r = spawnSync(process.execPath, [CLI_PATH, ...args], {
-    encoding: 'utf8',
-    input: input ?? undefined,
-    env: {
-      ...process.env,
-      CLOCK_API_BASE: ctx.worker.url,
-      CLOCK_ADMIN_SECRET: ADMIN,
-      CLOCK_E2E_DIR: ctx.e2e,
-      CLOCK_INVITE_JSON: '',
-      CLOCK_PASSWORD: '',
-      CLOCK_CLIENT_CRYPTO: CRYPTO_PATH ?? '',
-      ...env,
-    },
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [CLI_PATH, ...args], {
+      env: {
+        ...process.env,
+        CLOCK_API_BASE: ctx.worker.url,
+        CLOCK_ADMIN_SECRET: ADMIN,
+        CLOCK_E2E_DIR: ctx.e2e,
+        CLOCK_INVITE_JSON: '',
+        CLOCK_PASSWORD: '',
+        CLOCK_CLIENT_CRYPTO: CRYPTO_PATH ?? '',
+        ...env,
+      },
+    });
+    let out = '', errOut = '';
+    child.stdout.on('data', (d) => { out += d; });
+    child.stderr.on('data', (d) => { errOut += d; });
+    child.on('error', reject);
+    child.on('close', (code) => resolve({ code, out, err: errOut }));
+    if (input !== null) child.stdin.write(input);
+    child.stdin.end(); // non-interactive runs never read stdin (EOF is safe)
   });
-  return { code: r.status, out: r.stdout ?? '', err: r.stderr ?? '' };
 }
 
 /** Async spawn with piped stdio (for the interactive SAS flow). */
@@ -130,9 +140,9 @@ async function unlock(invite, password) {
 }
 
 /** Write a row to the mock directly (client lib + fetch — like the live suite). */
-async function putRow(ui, id, ver, ep, kData, payload) {
+async function putRow(ui, id, ver, ep, kData, payload, base) {
   const env = await ctx.C.encryptRow(kData, id, ver, ep, payload);
-  const r = await fetch(ctx.worker.url + '/rows/' + id, {
+  const r = await fetch((base ?? ctx.worker.url) + '/rows/' + id, {
     method: 'PUT',
     headers: { Authorization: 'Bearer ' + ui, 'Content-Type': 'application/json' },
     body: JSON.stringify({ ver, ep, nonce: env.nonce, ct: env.ct }),
@@ -163,9 +173,10 @@ test('parseArgs: commands, flags, value options, errors', () => {
   assert.equal(cli.parseArgs([]).cmd, 'help');
   assert.equal(cli.parseArgs(['--version']).cmd, 'version');
   assert.throws(() => cli.parseArgs(['bogus']), /unknown command/);
-  assert.throws(() => cli.parseArgs(['config', '--nope']), /bad option|does not take/);
+  assert.throws(() => cli.parseArgs(['config', '--nope']), /unknown flag/);
   assert.throws(() => cli.parseArgs(['config', '--api-base']), /needs a value/);
   assert.throws(() => cli.parseArgs(['config', '--force=1']), /does not take a value/);
+  assert.throws(() => cli.parseArgs(['bootstrap', 'p', '--foce']), /unknown flag: --foce/); // typo catch
 });
 
 test('SAS derivation matches hand-computed HMAC vectors (§8.5 v5.1 PIN)', async () => {
@@ -245,26 +256,27 @@ test('resolveCredentials: flag > env > file precedence, e2e dir isolation', () =
   assert.equal(c.apiBase, 'http://x');
 });
 
-test('CLI --help / --version / usage errors (no crypto lib needed)', () => {
-  const h = runCli(['--help']);
+test('CLI --help / --version / usage errors (no crypto lib needed)', async () => {
+  const h = await runCli(['--help']);
   assert.equal(h.code, 0);
   for (const cmd of ['bootstrap', 'config', 'rewrap', 'tokens', 'rekey', 'snapshot', 'restore', 'setup', 'dump-invite']) {
     assert.ok(h.out.includes(cmd), 'help lists ' + cmd);
   }
   assert.ok(h.out.includes('CLOCK_PASSWORD'), 'help documents the env var');
-  assert.equal(runCli(['--version']).code, 0);
-  assert.match(runCli(['--version']).out, /clock-cli \d+\.\d+\.\d+ \(protocol 5\.1\)/);
-  const bad = runCli(['frobnicate']);
+  const v = await runCli(['--version']);
+  assert.equal(v.code, 0);
+  assert.match(v.out, /clock-cli \d+\.\d+\.\d+ \(protocol 5\.1\)/);
+  const bad = await runCli(['frobnicate']);
   assert.equal(bad.code, 2);
   assert.match(bad.err, /unknown command/);
-  assert.equal(runCli(['tokens']).code, 2, 'tokens without a rotate flag is a usage error');
-  assert.equal(runCli(['bootstrap', 'shortpw']).code, 2, 'short password rejected (§2)');
+  assert.equal((await runCli(['tokens'])).code, 2, 'tokens without a rotate flag is a usage error');
+  assert.equal((await runCli(['bootstrap', 'shortpw'])).code, 2, 'short password rejected (§2)');
 });
 
 // ================================================= full lifecycle (mock A)
 
 test('bootstrap: fresh config + §8.6 invite on stdout; 409 friendly; --qr renders', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
-  const r = runCli(['bootstrap', PASSWORD]);
+  const r = await runCli(['bootstrap', PASSWORD]);
   assert.equal(r.code, 0, r.err);
   const invite = JSON.parse(r.out); // stdout is the invite, and ONLY that
   assert.equal(invite.v, 1);
@@ -277,7 +289,7 @@ test('bootstrap: fresh config + §8.6 invite on stdout; 409 friendly; --qr rende
   assert.ok(r.err.includes('§8.1') || r.err.includes('bootstrap OK'));
 
   // second bootstrap without --force -> friendly 409, exit 1, no state change
-  const again = runCli(['bootstrap', PASSWORD]);
+  const again = await runCli(['bootstrap', PASSWORD]);
   assert.equal(again.code, 1);
   assert.match(again.err, /already exists/);
   assert.match(again.err, /--force/);
@@ -289,7 +301,7 @@ test('bootstrap: fresh config + §8.6 invite on stdout; 409 friendly; --qr rende
 });
 
 test('config: clear shape, ep-vs-invite check, stale-ep warning', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
-  const r = runCli(['config', PASSWORD, '--invite', ctx.inviteFile]);
+  const r = await runCli(['config', PASSWORD, '--invite', ctx.inviteFile]);
   assert.equal(r.code, 0, r.err);
   const cfg = JSON.parse(r.out);
   assert.deepEqual(Object.keys(cfg).sort(), ['ep', 'kdf', 'kdf_params', 'salt', 'ver', 'wrapped']);
@@ -299,14 +311,14 @@ test('config: clear shape, ep-vs-invite check, stale-ep warning', { skip: !CRYPT
   // tampered invite ep -> stale warning (bearer still valid)
   const invite = JSON.parse(fs.readFileSync(ctx.inviteFile, 'utf8'));
   const stale = saveInvite('invite-stale.json', { ...invite, ep: invite.ep + 5 });
-  const r2 = runCli(['config', PASSWORD, '--invite', stale]);
+  const r2 = await runCli(['config', PASSWORD, '--invite', stale]);
   assert.equal(r2.code, 0);
   assert.match(r2.err, /STALE/);
 
   // wrong password -> unlock cross-check fails
-  const r3 = runCli(['config', PASSWORD2, '--invite', ctx.inviteFile]);
+  const r3 = await runCli(['config', PASSWORD2, '--invite', ctx.inviteFile]);
   assert.equal(r3.code, 1);
-  assert.match(r3.err, /unlock FAILED/);
+  assert.match(r3.err, /unwrap failed: the password does not unlock this invite/);
 });
 
 test('rows round-trip: client-lib writes decrypt through the CLI-held keys', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
@@ -323,7 +335,7 @@ test('rows round-trip: client-lib writes decrypt through the CLI-held keys', { s
 
 test('rewrap (same password): fresh nonce wrap, AES1 unchanged, invite re-issued', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const old = JSON.parse(fs.readFileSync(ctx.inviteFile, 'utf8'));
-  const r = runCli(['rewrap', PASSWORD, '--invite', ctx.inviteFile]);
+  const r = await runCli(['rewrap', PASSWORD, '--invite', ctx.inviteFile]);
   assert.equal(r.code, 0, r.err);
   const invite = JSON.parse(r.out);
   assert.equal(invite.salt, old.salt, 'same salt (no password change)');
@@ -341,27 +353,27 @@ test('rewrap (same password): fresh nonce wrap, AES1 unchanged, invite re-issued
 });
 
 test('rewrap --new-password: old password dies, new one unlocks', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
-  const r = runCli(['rewrap', PASSWORD, '--new-password', PASSWORD2, '--invite', ctx.inviteFile]);
+  const r = await runCli(['rewrap', PASSWORD, '--new-password', PASSWORD2, '--invite', ctx.inviteFile]);
   assert.equal(r.code, 0, r.err);
   const invite = JSON.parse(r.out);
   const oldSalt = JSON.parse(fs.readFileSync(ctx.inviteFile, 'utf8')).salt;
   assert.notEqual(invite.salt, oldSalt, 'salt rotated for the new KEK');
-  const ok = runCli(['config', PASSWORD2, '--invite', saveInvite('invite-a3.json', invite)]);
+  const ok = await runCli(['config', PASSWORD2, '--invite', saveInvite('invite-a3.json', invite)]);
   assert.equal(ok.code, 0, ok.err);
-  const bad = runCli(['config', PASSWORD, '--invite', saveInvite('invite-a3b.json', invite)]);
+  const bad = await runCli(['config', PASSWORD, '--invite', saveInvite('invite-a3b.json', invite)]);
   assert.equal(bad.code, 1);
-  assert.match(bad.err, /unlock FAILED|password/);
+  assert.match(bad.err, /unwrap failed: the password does not unlock this invite/);
   ctx.inviteFile = saveInvite('invite-a3.json', invite);
   ctx.password = PASSWORD2;
 });
 
 test('rekey (§15 Type B, v5.1 order): ep+1, all rows re-encrypted ver+1, new invite', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const before = JSON.parse(fs.readFileSync(ctx.inviteFile, 'utf8'));
-  const r = runCli(['rekey', ctx.password, '--invite', ctx.inviteFile]);
+  const r = await runCli(['rekey', ctx.password, '--invite', ctx.inviteFile]);
   assert.equal(r.code, 0, r.err);
   const invite = JSON.parse(r.out);
   assert.equal(invite.ep, before.ep + 1, 'ep advanced');
-  assert.match(r.err, /re-provision the clock/);
+  assert.match(r.err, /re-provision the CLOCK over the setup channel/);
   assert.match(r.err, /§8.5|setup/);
 
   // server-side: config at ep+1 with the new wrap; every row ver+1/ep'
@@ -388,7 +400,7 @@ test('rekey (§15 Type B, v5.1 order): ep+1, all rows re-encrypted ver+1, new in
 
 test('rekey --keep-tokens: bearer from the previous invite stays valid', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const prevFile = ctx.inviteFile;
-  const r = runCli(['rekey', ctx.password, '--keep-tokens', '--invite', prevFile]);
+  const r = await runCli(['rekey', ctx.password, '--keep-tokens', '--invite', prevFile]);
   assert.equal(r.code, 0, r.err);
   const invite = JSON.parse(r.out);
   const prev = JSON.parse(fs.readFileSync(prevFile, 'utf8'));
@@ -396,7 +408,7 @@ test('rekey --keep-tokens: bearer from the previous invite stays valid', { skip:
   assert.equal(invite.ep, prev.ep + 1);
   // the PREVIOUS invite (same token, old wrap) still authenticates — its
   // derived AUTH_UI equals the kept one — though its wrapped blob is stale.
-  const stillWorks = runCli(['config', ctx.password, '--invite', prevFile]);
+  const stillWorks = await runCli(['config', ctx.password, '--invite', prevFile]);
   assert.equal(stillWorks.code, 0, 'kept token still accepted');
   assert.match(stillWorks.err, /differ from the invite/); // wrap moved under it
   ctx.inviteFile = saveInvite('invite-a5.json', invite);
@@ -405,25 +417,25 @@ test('rekey --keep-tokens: bearer from the previous invite stays valid', { skip:
 test('rekey refuses when a row is undecryptable; --skip-undecryptable abandons it', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const mock = await startMockWorker({ adminSecret: ADMIN });
   try {
-    const b = runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
+    const b = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
     const invite = JSON.parse(b.out);
     const f = saveInvite('invite-d.json', invite);
     const { ui, keys } = await unlock(invite, PASSWORD);
-    await putRow(ui, 'alm:good', 1, 1, keys.K_data, { label: 'good' });
+    await putRow(ui, 'alm:good', 1, 1, keys.K_data, { label: 'good' }, mock.url);
     // a row sealed under a RANDOM key (simulates old-ep residue / corruption)
-    const junk = ctx.C ? await ctx.C.encryptRow(new Uint8Array(32).fill(3), 'alm:junk', 1, 1, { label: 'junk' }) : null;
+    const junk = await ctx.C.encryptRow(new Uint8Array(32).fill(3), 'alm:junk', 1, 1, { label: 'junk' });
     const pj = await fetch(mock.url + '/rows/alm:junk', {
       method: 'PUT', headers: { Authorization: 'Bearer ' + ui, 'Content-Type': 'application/json' },
       body: JSON.stringify({ ver: 1, ep: 1, nonce: junk.nonce, ct: junk.ct }),
     });
     assert.equal(pj.status, 200);
 
-    const refuse = runCli(['rekey', PASSWORD, '--invite', f], { env: { CLOCK_API_BASE: mock.url } });
+    const refuse = await runCli(['rekey', PASSWORD, '--invite', f], { env: { CLOCK_API_BASE: mock.url } });
     assert.equal(refuse.code, 1);
     assert.match(refuse.err, /failed to decrypt/);
     assert.match(refuse.err, /--skip-undecryptable/);
 
-    const skip = runCli(['rekey', PASSWORD, '--skip-undecryptable', '--invite', f], { env: { CLOCK_API_BASE: mock.url } });
+    const skip = await runCli(['rekey', PASSWORD, '--skip-undecryptable', '--invite', f], { env: { CLOCK_API_BASE: mock.url } });
     assert.equal(skip.code, 0, skip.err);
     const invite2 = JSON.parse(skip.out);
     const { ui: ui2, keys: keys2 } = await unlock(invite2, PASSWORD);
@@ -433,7 +445,7 @@ test('rekey refuses when a row is undecryptable; --skip-undecryptable abandons i
     assert.equal(good.ver, 2); assert.equal(good.ep, 2);
     const junkM = man.find((m) => m.id === 'alm:junk');
     assert.equal(junkM.ver, 1); assert.equal(junkM.ep, 1, 'undecryptable row left untouched');
-    const dec = await ctx.C.decryptRow(keys2, (await apiGet('/rows/alm:good', ui2, mock.url)).json);
+    const dec = await ctx.C.decryptRow(keys2.K_data, (await apiGet('/rows/alm:good', ui2, mock.url)).json);
     assert.equal(dec.payload.label, 'good');
   } finally {
     await mock.close();
@@ -442,7 +454,7 @@ test('rekey refuses when a row is undecryptable; --skip-undecryptable abandons i
 
 test('snapshot + restore (§14): byte-identical envelopes, config replay, invite survives', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const snapFile = path.join(ctx.tmp, 'snap.json');
-  const s = runCli(['snapshot', snapFile, ctx.password, '--invite', ctx.inviteFile]);
+  const s = await runCli(['snapshot', snapFile, ctx.password, '--invite', ctx.inviteFile]);
   assert.equal(s.code, 0, s.err);
   const snap = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
   assert.equal(snap.v, 1);
@@ -452,14 +464,14 @@ test('snapshot + restore (§14): byte-identical envelopes, config replay, invite
   assert.equal((fs.statSync(snapFile).mode & 0o777), 0o600, 'snapshot written mode 600');
 
   // destroy the state: force-bootstrap with a DIFFERENT password
-  const wipe = runCli(['bootstrap', 'throwaway-password-0123456789-abcdefghijklmnopqrstuvwxyz', '--force'], { });
+  const wipe = await runCli(['bootstrap', 'throwaway-password-0123456789-abcdefghijklmnopqrstuvwxyz', '--force'], { });
   assert.equal(wipe.code, 0, wipe.err);
   const wipeInvite = JSON.parse(wipe.out);
   const wUi = (await unlock(wipeInvite, 'throwaway-password-0123456789-abcdefghijklmnopqrstuvwxyz')).ui;
   assert.equal((await apiGet('/rows', wUi)).json.rows.length, 0, 'rows wiped');
 
   // restore: config back at the snapshot's ep, rows verbatim + byte-identical
-  const r = runCli(['restore', snapFile]);
+  const r = await runCli(['restore', snapFile]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.err, /restore OK/);
   const cfg = (await apiGet('/config', snap.auth.auth_ui)).json;
@@ -476,27 +488,27 @@ test('snapshot + restore (§14): byte-identical envelopes, config replay, invite
     assert.equal(g.json.ep, row.ep);
   }
   // the pre-wipe invite unlocks the restored state again
-  const ok = runCli(['config', ctx.password, '--invite', ctx.inviteFile]);
+  const ok = await runCli(['config', ctx.password, '--invite', ctx.inviteFile]);
   assert.equal(ok.code, 0, ok.err);
 
   // snapshot validation failures
   const bad1 = path.join(ctx.tmp, 'bad1.json'); fs.writeFileSync(bad1, '{oops');
-  assert.equal(runCli(['restore', bad1]).code, 2);
+  assert.equal((await runCli(['restore', bad1])).code, 2);
   const bad2 = path.join(ctx.tmp, 'bad2.json');
   fs.writeFileSync(bad2, JSON.stringify({ v: 1, kind: 'other', config: {}, auth: {}, rows: [] }));
-  assert.equal(runCli(['restore', bad2]).code, 2);
-  assert.equal(runCli(['restore', path.join(ctx.tmp, 'missing.json')]).code, 2);
+  assert.equal((await runCli(['restore', bad2])).code, 2);
+  assert.equal((await runCli(['restore', path.join(ctx.tmp, 'missing.json')])).code, 2);
 });
 
 test('bootstrap --force wipes; --passwordless variant; --qr terminal render', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const mock = await startMockWorker({ adminSecret: ADMIN });
   try {
-    const b1 = runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
+    const b1 = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
     const invite1 = JSON.parse(b1.out);
     const { ui, keys } = await unlock(invite1, PASSWORD);
-    await putRow(ui, 'alm:x', 1, 1, keys.K_data, { a: 1 });
+    await putRow(ui, 'alm:x', 1, 1, keys.K_data, { a: 1 }, mock.url);
 
-    const f = runCli(['bootstrap', PASSWORD, '--force', '--qr'], { env: { CLOCK_API_BASE: mock.url } });
+    const f = await runCli(['bootstrap', PASSWORD, '--force', '--qr'], { env: { CLOCK_API_BASE: mock.url } });
     assert.equal(f.code, 0, f.err);
     const invite2 = JSON.parse(f.out);
     assert.notEqual(invite2.salt, invite1.salt, 'fresh salt');
@@ -510,7 +522,7 @@ test('bootstrap --force wipes; --passwordless variant; --qr terminal render', { 
     assert.doesNotThrow(() => JSON.parse(f.out));
 
     // passwordless invite: carries AES1; unlocks without any password
-    const p = runCli(['bootstrap', PASSWORD, '--force', '--passwordless'], { env: { CLOCK_API_BASE: mock.url } });
+    const p = await runCli(['bootstrap', PASSWORD, '--force', '--passwordless'], { env: { CLOCK_API_BASE: mock.url } });
     const pinv = JSON.parse(p.out);
     assert.deepEqual(Object.keys(pinv).sort(), ['aes1', 'auth_ui', 'ep', 'v']);
     const aes1 = new Uint8Array(Buffer.from(pinv.aes1, 'base64'));
@@ -527,14 +539,14 @@ test('bootstrap --force wipes; --passwordless variant; --qr terminal render', { 
 test('tokens --rotate-ui / --rotate-clock (§8.4): generate, PUT, print, old dies', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const mock = await startMockWorker({ adminSecret: ADMIN });
   try {
-    const b = runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
+    const b = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
     const invite = JSON.parse(b.out);
     const oldUi = (await unlock(invite, PASSWORD)).ui;
 
-    const noFlags = runCli(['tokens'], { env: { CLOCK_API_BASE: mock.url } });
+    const noFlags = await runCli(['tokens'], { env: { CLOCK_API_BASE: mock.url } });
     assert.equal(noFlags.code, 2);
 
-    const r = runCli(['tokens', '--rotate-ui'], { env: { CLOCK_API_BASE: mock.url } });
+    const r = await runCli(['tokens', '--rotate-ui'], { env: { CLOCK_API_BASE: mock.url } });
     assert.equal(r.code, 0, r.err);
     const out = JSON.parse(r.out);
     assert.match(out.auth_ui, /^[0-9a-f]{64}$/);
@@ -543,14 +555,14 @@ test('tokens --rotate-ui / --rotate-clock (§8.4): generate, PUT, print, old die
     assert.equal((await apiGet('/config', oldUi, mock.url)).status, 404, 'old AUTH_UI dead');
     assert.equal((await apiGet('/config', out.auth_ui, mock.url)).status, 200, 'new AUTH_UI live');
 
-    const r2 = runCli(['tokens', '--rotate-ui', '--rotate-clock'], { env: { CLOCK_API_BASE: mock.url } });
+    const r2 = await runCli(['tokens', '--rotate-ui', '--rotate-clock'], { env: { CLOCK_API_BASE: mock.url } });
     const out2 = JSON.parse(r2.out);
     assert.match(out2.auth_ui, /^[0-9a-f]{64}$/);
     assert.match(out2.auth_clock, /^[0-9a-f]{64}$/);
     assert.notEqual(out2.auth_clock, out.auth_ui);
 
     // wrong admin secret -> silent 404 -> clean CLI error
-    const wrong = runCli(['tokens', '--rotate-ui'], {
+    const wrong = await runCli(['tokens', '--rotate-ui'], {
       env: { CLOCK_API_BASE: mock.url, CLOCK_ADMIN_SECRET: ADMIN_WRONG },
     });
     assert.equal(wrong.code, 1);
@@ -562,125 +574,131 @@ test('tokens --rotate-ui / --rotate-clock (§8.4): generate, PUT, print, old die
 
 // ================================================== setup channel (mock C)
 
+/** Await the first match of `re` in a child's accumulated stderr. */
+function waitErr(re, child, timeout = 15000) {
+  return new Promise((resolve, reject) => {
+    let acc = '';
+    const t = setTimeout(() => reject(new Error('timeout waiting for ' + re + '; stderr so far: ' + acc)), timeout);
+    const onData = (d) => {
+      acc += d;
+      const m = re.exec(acc);
+      if (m) { clearTimeout(t); resolve(m); }
+    };
+    child.stderr.on('data', onData);
+    child.on('close', () => {
+      const m = re.exec(acc);
+      if (m) { clearTimeout(t); resolve(m); }
+    });
+  });
+}
+
+/** Await the owner's SAS (derived during /setup/hello, polled). */
+function ownerSas(owner) {
+  return new Promise((resolve, reject) => {
+    const t0 = Date.now();
+    (function poll() {
+      const s = owner.sas();
+      if (s) return resolve(s);
+      if (Date.now() - t0 > 5000) return reject(new Error('owner SAS not derived'));
+      setTimeout(poll, 25);
+    })();
+  });
+}
+
 test('setup channel (§8.5): X25519 -> K_setup -> SAS on both sides -> sealed payload', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const worker = await startMockWorker({ adminSecret: ADMIN });
-  const owner = await startMockSetupOwner({});
+  const owners = []; // every mock owner this test creates — closed in finally
+  const newOwner = async () => { const o = await startMockSetupOwner({}); owners.push(o); return o; };
+  const owner = await newOwner();
   try {
-    const b = runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: worker.url } });
+    const b = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: worker.url } });
     const inviteFile = saveInvite('invite-c.json', JSON.parse(b.out));
-
-    // interactive SAS over a pipe: read the CLI's SAS line, compare with the
-    // owner's independent derivation, answer with the owner's digits
-    const { child, getOut, getErr } = runCliAsync(
-      ['setup', PASSWORD, '--invite', inviteFile, '--base', owner.url, '--ssid', 'HomeNet', '--wifi-pass', 'hunter42'],
-      { CLOCK_API_BASE: worker.url },
-    );
-    let err = '';
-    const sasLine = await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('SAS line not printed; stderr=' + err)), 15000);
-      child.stderr.on('data', (d) => {
-        err += d;
-        const m = /SAS: (\d{6})/.exec(err);
-        if (m) { clearTimeout(t); resolve({ cli: m[1], line: m[0] }); }
-      });
-    });
-    assert.match(sasLine.line, /compare with the digits on the CLOCK display/);
-    const ownerSas = await new Promise((resolve, reject) => {
-      const t0 = Date.now();
-      (function poll() {
-        const s = owner.sas();
-        if (s) return resolve(s);
-        if (Date.now() - t0 > 5000) return reject(new Error('owner SAS not derived'));
-        setTimeout(poll, 50);
-      })();
-    });
-    assert.equal(sasLine.cli, ownerSas, 'CLI SAS == owner SAS (both derive K_setup)');
-    child.stdin.write(ownerSas + '\n');
-    const code = await new Promise((resolve) => child.on('close', resolve));
-    assert.equal(code, 0, 'setup exit 0; stderr=' + err);
-
-    // the owner decrypted the sealed blob (independent WebCrypto path) and
-    // got exactly the invite's AES1/AUTH_CLOCK + the WiFi credentials (F9)
-    const got = owner.received();
     const want = await unlock(JSON.parse(fs.readFileSync(inviteFile, 'utf8')), PASSWORD);
+    const wrongFor = (sas) => (sas === '000000' ? '000001' : '000000');
+
+    // -- happy path: interactive SAS over a pipe. Read the CLI's SAS, check
+    // it equals the owner's INDEPENDENT derivation, answer with the digits.
+    const run = (args) => runCliAsync(['setup', PASSWORD, '--invite', inviteFile, ...args],
+      { CLOCK_API_BASE: worker.url });
+    const good = run(['--base', owner.url, '--ssid', 'HomeNet', '--wifi-pass', 'hunter42']);
+    const cliSas = (await waitErr(/SAS: (\d{6})  \(§8\.5 step 3/, good.child))[1];
+    assert.equal(cliSas, await ownerSas(owner), 'CLI SAS == owner SAS (same K_setup, both sides)');
+    good.child.stdin.write(cliSas + '\n');
+    assert.equal(await new Promise((r) => good.child.on('close', r)), 0, 'exit 0; stderr=' + good.getErr());
+    // the owner decrypted the sealed blob with plain WebCrypto (independent
+    // path) and received exactly the invite's AES1/AUTH_CLOCK + WiFi (F9)
+    const got = owner.received();
     assert.equal(got.aes1, Buffer.from(want.aes1).toString('base64'), 'owner received AES1');
     assert.equal(got.auth_clock, want.clock, 'owner received AUTH_CLOCK');
     assert.equal(got.wifi_ssid, 'HomeNet');
     assert.equal(got.wifi_pass, 'hunter42');
     assert.equal(owner.sealRequestCount(), 1);
 
-    // negative: WRONG SAS over the pipe -> abort before sealing
-    const owner2 = await startMockSetupOwner({});
-    const neg = runCliAsync(
-      ['setup', PASSWORD, '--invite', inviteFile, '--base', owner2.url],
-      { CLOCK_API_BASE: worker.url },
-    );
-    await new Promise((resolve, reject) => {
-      const t = setTimeout(() => reject(new Error('no SAS line')), 15000);
-      neg.child.stderr.on('data', (d) => { if (/SAS: \d{6}/.test(String(d) + '')) { clearTimeout(t); resolve(); } if ((neg.getErr() + d).match(/SAS: \d{6}/)) { clearTimeout(t); resolve(); } });
-    });
-    neg.child.stdin.write('000000\n'); // almost surely wrong (1/1e6)
-    const negCode = await new Promise((resolve) => neg.child.on('close', resolve));
-    assert.equal(negCode, 1);
+    // -- WRONG digits on the interactive prompt -> abort BEFORE sealing
+    const owner2 = await newOwner();
+    const bad = run(['--base', owner2.url]);
+    const badSas = (await waitErr(/SAS: (\d{6})/, bad.child))[1];
+    bad.child.stdin.write(wrongFor(badSas) + '\n');
+    assert.equal(await new Promise((r) => bad.child.on('close', r)), 1);
     assert.equal(owner2.sealRequestCount(), 0, 'nothing sealed on SAS mismatch');
-    await owner2.close();
+    assert.match(bad.getErr(), /SAS not confirmed/);
 
-    // --confirm-sas with the correct digits (non-interactive path)
-    const owner3 = await startMockSetupOwner({});
-    const pre = await new Promise((resolve, reject) => {
-      // first run prints the SAS then aborts (EOF on stdin, no --confirm-sas)
-      const r = spawnSync(process.execPath, [CLI_PATH, 'setup', PASSWORD, '--invite', inviteFile,
-        '--base', owner3.url, '--ssid', 'S2'], {
-        input: '', // immediate EOF
-        env: { ...process.env, CLOCK_API_BASE: worker.url, CLOCK_ADMIN_SECRET: ADMIN,
-          CLOCK_E2E_DIR: ctx.e2e, CLOCK_INVITE_JSON: '', CLOCK_PASSWORD: '',
-          CLOCK_CLIENT_CRYPTO: CRYPTO_PATH },
-      });
-      const m = /SAS: (\d{6})/.exec(r.stderr ?? '');
-      if (m) resolve(m[1]); else reject(new Error('no SAS on EOF run: ' + r.stderr));
-    });
-    const okRun = runCli(['setup', PASSWORD, '--invite', inviteFile, '--base', owner3.url,
-      '--confirm-sas', pre, '--ssid', 'S2'], { env: { CLOCK_API_BASE: worker.url } });
-    assert.equal(okRun.code, 0, okRun.err);
-    assert.equal(owner3.received().wifi_ssid, 'S2');
-    // note: owner3 kept its keypair, so the SAME X25519 shared... no — the
-    // CLI sent a NEW ephemeral pub on the okRun; the owner re-derived. The
-    // --confirm-sas digits came from the FIRST run's derivation but still
-    // matched, because the mock owner is deterministic per keypair only.
-    // (Both runs derived the same SAS because the mock owner reuses its
-    // X25519 keypair and the CLI's ephemeral pub was different — see below.)
-    await owner3.close();
+    // -- --confirm-sas with WRONG digits (non-interactive) -> abort, no seal
+    const owner3 = await newOwner();
+    const flag = run(['--base', owner3.url, '--confirm-sas', '999998']);
+    await new Promise((r) => flag.child.on('close', (c) => r(c)));
+    assert.notEqual(flag.child.exitCode, 0);
+    assert.equal(owner3.sealRequestCount(), 0);
+    assert.match(flag.getErr(), /SAS mismatch/);
 
-    // owner REJECTS the sealed blob (GCM fail) -> clean CLI failure
-    const owner4 = await startMockSetupOwner({});
+    // -- EOF on stdin (no --confirm-sas) -> abort after printing the SAS
+    const eof = await runCli(
+      ['setup', PASSWORD, '--invite', inviteFile, '--base', owner3.url],
+      { input: '', env: { CLOCK_API_BASE: worker.url } },
+    );
+    assert.equal(eof.code, 1, 'EOF run aborts: ' + eof.err);
+    assert.match(eof.err, /SAS: \d{6}/, 'SAS still printed');
+    assert.equal(owner3.sealRequestCount(), 0, 'never sealed');
+
+    // -- owner REJECTS the sealed blob (its setRejectsSeal hook) -> the CLI
+    // reports the 400 and exits nonzero (nothing persisted on the clock)
+    const owner4 = await newOwner();
     owner4.setRejectsSeal(true);
-    const pre4 = await new Promise((resolve, reject) => {
-      const r = spawnSync(process.execPath, [CLI_PATH, 'setup', PASSWORD, '--invite', inviteFile,
-        '--base', owner4.url], {
-        input: '',
-        env: { ...process.env, CLOCK_API_BASE: worker.url, CLOCK_ADMIN_SECRET: ADMIN,
-          CLOCK_E2E_DIR: ctx.e2e, CLOCK_INVITE_JSON: '', CLOCK_PASSWORD: '',
-          CLOCK_CLIENT_CRYPTO: CRYPTO_PATH },
-      });
-      const m = /SAS: (\d{6})/.exec(r.stderr ?? '');
-      if (m) resolve(m[1]); else reject(new Error('no SAS: ' + r.stderr));
+    const rej = run(['--base', owner4.url]);
+    const rejSas = (await waitErr(/SAS: (\d{6})/, rej.child))[1];
+    rej.child.stdin.write(rejSas + '\n');
+    assert.equal(await new Promise((r) => rej.child.on('close', r)), 1);
+    assert.match(rej.getErr(), /REJECTED/);
+
+    // -- the crypto path, function-level, against a fresh owner: proves the
+    // exported helpers produce exactly what an independent peer accepts
+    const owner5 = await newOwner();
+    const pair = cli.setupX25519Pair();
+    const hello = await (await fetch(owner5.url + '/setup/hello', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ cli_pub: Buffer.from(pair.pubRaw).toString('base64') }),
+    })).json();
+    const clockPub = new Uint8Array(Buffer.from(hello.clock_pub, 'base64'));
+    const kSetup = await cli.kSetupFromShared(ctx.C, cli.x25519Shared(pair.privateKey, cli.x25519PublicFromRaw(clockPub)));
+    const sas = await cli.sasFromKSetup(ctx.C, kSetup);
+    assert.equal(sas, await ownerSas(owner5), 'exported-path SAS matches the owner');
+    const sealed = await cli.sealSetupPayload(ctx.C, kSetup, {
+      aes1: want.aes1, authClock: want.clock, wifiSsid: 'Net5', wifiPass: 'pw5',
     });
-    const rej = runCli(['setup', PASSWORD, '--invite', inviteFile, '--base', owner4.url,
-      '--confirm-sas', pre4], { env: { CLOCK_API_BASE: worker.url } });
-    assert.equal(rej.code, 1);
-    assert.match(rej.err, /REJECTED/);
-    await owner4.close();
+    const sealRes = await fetch(owner5.url + '/setup/seal', { method: 'POST', body: Buffer.from(sealed) });
+    assert.equal(sealRes.status, 200);
+    assert.equal(owner5.received().wifi_ssid, 'Net5');
   } finally {
-    await owner.close();
-    await worker.close();
+    for (const o of owners) await o.close().catch(() => {});
+    await worker.close().catch(() => {});
   }
 });
 
 // ======================================================= dump-invite
 
-test('dump-invite: derived info only, never key material', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, () => {
+test('dump-invite: derived info only, never key material', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const invite = JSON.parse(fs.readFileSync(ctx.inviteFile, 'utf8'));
-  const r = runCli(['dump-invite', ctx.password, '--invite', ctx.inviteFile]);
+  const r = await runCli(['dump-invite', ctx.password, '--invite', ctx.inviteFile]);
   assert.equal(r.code, 0, r.err);
   assert.match(r.out, new RegExp('ep\\s+: ' + invite.ep));
   assert.match(r.out, /argon2id/);
@@ -692,28 +710,28 @@ test('dump-invite: derived info only, never key material', { skip: !CRYPTO_PATH 
   assert.ok(!r.err.includes(invite.auth_ui));
 
   // wrong password -> FAILED check, still no key material
-  const bad = runCli(['dump-invite', 'wrong-password-0123456789-abcdefghijklmnopqrstuvwxyz-XX', '--invite', ctx.inviteFile]);
+  const bad = await runCli(['dump-invite', 'wrong-password-0123456789-abcdefghijklmnopqrstuvwxyz-XX', '--invite', ctx.inviteFile]);
   assert.equal(bad.code, 0, 'dump-invite itself succeeds (informational)');
   assert.match(bad.err, /unlock check: FAILED/);
 
   // passwordless variant
   const pinv = cli.buildPasswordlessInvite({ ep: 9, aes1: new Uint8Array(32).fill(5), authUi: 'ab'.repeat(32) });
   const pf = saveInvite('invite-pwless.json', pinv);
-  const p = runCli(['dump-invite', '--invite', pf]);
+  const p = await runCli(['dump-invite', '--invite', pf]);
   assert.equal(p.code, 0);
   assert.match(p.out, /PASSWORDLESS/);
   assert.ok(!p.out.includes(Buffer.from(new Uint8Array(32).fill(5)).toString('base64')));
   assert.ok(!p.out.includes(pinv.aes1));
 });
 
-test('admin-secret and invite credential errors are clean usage errors', () => {
-  const r = runCli(['tokens', '--rotate-ui'], { env: { CLOCK_ADMIN_SECRET: '' } });
+test('admin-secret and invite credential errors are clean usage errors', async () => {
+  const r = await runCli(['tokens', '--rotate-ui'], { env: { CLOCK_ADMIN_SECRET: '' } });
   assert.equal(r.code, 2);
   assert.match(r.err, /admin secret required/);
-  const r2 = runCli(['config', PASSWORD]); // no invite anywhere
+  const r2 = await runCli(['config', PASSWORD]); // no invite anywhere
   assert.equal(r2.code, 2);
   assert.match(r2.err, /invite JSON required/);
-  const r3 = runCli(['bootstrap', PASSWORD], { env: { CLOCK_ADMIN_SECRET: 'not-hex' } });
+  const r3 = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_ADMIN_SECRET: 'not-hex' } });
   assert.equal(r3.code, 2);
   assert.match(r3.err, /hex64/);
 });

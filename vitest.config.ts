@@ -1,7 +1,10 @@
 import { cloudflareTest } from "@cloudflare/vitest-plugin";
-import { defineConfig } from "vitest/config";
+import { configDefaults, defineConfig } from "vitest/config";
 
 export default defineConfig({
+  // scripts/** holds the operator CLI's own suite (node:test, run via
+  // `npm run test:cli`) — not vitest/workerd tests; keep them out of here.
+  test: { exclude: [...configDefaults.exclude, "scripts/**"] },
   plugins: [
     cloudflareTest({
       // Tests run fully offline: DO + WebSocket hibernation + D1 are all

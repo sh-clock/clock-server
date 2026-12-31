@@ -18,6 +18,20 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+      # Operator CLI suite (scripts/cli, node:test) — runs against local
+      # mocks only, never the real worker. It needs the sibling client repo
+      # for lib/crypto.js (the ONE crypto implementation); the checkout is
+      # best-effort and the suite skips with a notice if it is not readable.
+      - name: Checkout the client repo (crypto lib for the CLI suite)
+        uses: actions/checkout@v4
+        with:
+          repository: sh-clock/client
+          path: client
+        continue-on-error: true
+      - name: CLI suite
+        env:
+          CLOCK_CLIENT_CRYPTO: ${{ github.workspace }}/client/lib/crypto.js
+        run: npm run test:cli
       # Deploy is manual-only from a maintainer shell (needs
       # CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID secrets); CI never
       # deploys and never sees production secrets.

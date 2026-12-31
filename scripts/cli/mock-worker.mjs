@@ -81,7 +81,7 @@ async function readBody(req) {
  * state = { config, rows: Map, maxver: Map, writes: {win,count} } — exposed
  * for direct test assertions.
  */
-export function startMockWorker({ adminSecret, host = '127.0.0.1', port = 0 } = {}) {
+export async function startMockWorker({ adminSecret, host = '127.0.0.1', port = 0 } = {}) {
   if (!HEX64_RE.test(adminSecret ?? '')) throw new Error('mock adminSecret must be hex64');
   const state = { config: null, rows: new Map(), maxver: new Map(), writes: { win: 0, count: 0 } };
 
@@ -270,7 +270,7 @@ export function startMockWorker({ adminSecret, host = '127.0.0.1', port = 0 } = 
         server,
         url: `http://${host}:${server.address().port}`,
         state,
-        close: () => new Promise((r) => server.close(r)),
+        close: () => { server.closeAllConnections(); return new Promise((r) => server.close(r)); },
       });
     });
   });
@@ -286,7 +286,7 @@ export function startMockWorker({ adminSecret, host = '127.0.0.1', port = 0 } = 
  * Returns { server, url, sas: () => '123456', received: () => payload|null,
  *           rejectsSeal: bool (settable), close() }.
  */
-export function startMockSetupOwner({ host = '127.0.0.1', port = 0 } = {}) {
+export async function startMockSetupOwner({ host = '127.0.0.1', port = 0 } = {}) {
   const own = nodeCrypto.generateKeyPairSync('x25519');
   let session = null; // { cliPubRaw, kSetup }
   let sas = null;
@@ -353,7 +353,7 @@ export function startMockSetupOwner({ host = '127.0.0.1', port = 0 } = {}) {
         received: () => received,
         sealRequestCount: () => sealRequests.length,
         setRejectsSeal: (v) => { rejectsSeal = v; },
-        close: () => new Promise((r) => server.close(r)),
+        close: () => { server.closeAllConnections(); return new Promise((r) => server.close(r)); },
       });
     });
   });
