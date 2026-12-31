@@ -152,7 +152,9 @@ let _cryptoLibCache = null;
 /** Locate the client repo's crypto.js (env override, then sibling checkout). */
 export function findClientCrypto() {
   const fromEnv = process.env.CLOCK_CLIENT_CRYPTO ?? process.env.LIVE_CLIENT_CRYPTO;
-  if (fromEnv) return fromEnv;
+  // Env override must EXIST (CI's best-effort client checkout may have failed;
+  // fall through so the suite skips gracefully instead of crashing).
+  if (fromEnv && fs.existsSync(fromEnv)) return fromEnv;
   const cands = [
     path.resolve(REPO_ROOT, '..', 'client', 'lib', 'crypto.js'), // sibling checkout
     path.resolve(REPO_ROOT, '..', '..', 'repos', 'client', 'lib', 'crypto.js'),
