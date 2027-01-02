@@ -822,7 +822,13 @@ async function cmdRekeyResume(parsed, creds, C) {
   zero(nu.kek); zero(ou.kek);
   const cfg = await fetchConfig(creds.apiBase, nu.uiHex);
   const ep2 = cfg.ep;
-  log(`resume: config ep=${ep2} (invite ep=${newInvite.ep}${newInvite.ep !== ep2 ? ' — using the SERVER\'s' : ''})`);
+  if (newInvite.ep !== ep2) {
+    throw new CliError(
+      `config ep=${ep2} but the new invite says ep=${newInvite.ep} — the epoch moved again ` +
+      '(another rekey landed after the one being resumed?). Refusing: resume with the invite ' +
+      `printed by the rekey that set ep=${ep2}.`);
+  }
+  log(`resume: config ep=${ep2} (matches the new invite)`);
 
   const rows = await fetchAllRows(creds.apiBase, nu.uiHex);
   const done = [], pending = [], failed = [];
