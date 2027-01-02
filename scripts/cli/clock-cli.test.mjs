@@ -454,7 +454,7 @@ test('rekey refuses when a row is undecryptable; --skip-undecryptable abandons i
 
 test('snapshot + restore (§14): byte-identical envelopes, config replay, invite survives', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
   const snapFile = path.join(ctx.tmp, 'snap.json');
-  const s = await runCli(['snapshot', snapFile, ctx.password, '--invite', ctx.inviteFile]);
+  const s = await runCli(['snapshot', ctx.password, '--out', snapFile, '--invite', ctx.inviteFile]);
   assert.equal(s.code, 0, s.err);
   const snap = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
   assert.equal(snap.v, 1);
@@ -498,6 +498,148 @@ test('snapshot + restore (§14): byte-identical envelopes, config replay, invite
   fs.writeFileSync(bad2, JSON.stringify({ v: 1, kind: 'other', config: {}, auth: {}, rows: [] }));
   assert.equal((await runCli(['restore', bad2])).code, 2);
   assert.equal((await runCli(['restore', path.join(ctx.tmp, 'missing.json')])).code, 2);
+});
+
+test('rekey prints the invite BEFORE row migration; --resume finishes a died migration', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
+  const mock = await startMockWorker({ adminSecret: ADMIN });
+  try {
+    const b = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
+    const oldInviteFile = saveInvite('res-old.json', JSON.parse(b.out));
+    const { ui, keys } = await unlock(JSON.parse(b.out), PASSWORD);
+    for (let i = 1; i <= 3; i++) {
+      await putRow(ui, 'alm:r' + i, 1, 1, keys.K_data, { n: i }, mock.url);
+    }
+
+    // fail the 2nd row PUT of the rekey: row 1 already migrated, row 2 fails
+    process.env.MOCK_FAIL_ROW_PUT = '2';
+    let died;
+    try {
+      died = await runCli(['rekey', PASSWORD, '--invite', oldInviteFile], { env: { CLOCK_API_BASE: mock.url } });
+    } finally { delete process.env.MOCK_FAIL_ROW_PUT; }
+    assert.equal(died.code, 1, 'rekey must fail when a row PUT fails');
+    assert.match(died.err, /rekey commit landed/);
+    assert.match(died.err, /--resume/);
+    // the invite was printed BEFORE the failure — stdout is ONLY the invite
+    const newInvite = JSON.parse(died.out);
+    assert.equal(newInvite.ep, 2);
+    assert.match(newInvite.auth_ui, /^[0-9a-f]{64}$/);
+    const newInviteFile = saveInvite('res-new.json', newInvite);
+
+    // state on the server: the loop CONTINUES past a failed PUT (errors are
+    // collected), so r1+r3 migrated to ep2 and only r2 is stuck at ep1
+    const mid = (await apiGet('/rows', newInvite.auth_ui, mock.url)).json.rows;
+    assert.equal(mid.find((m) => m.id === 'alm:r1').ep, 2, 'r1 migrated before the failure');
+    assert.equal(mid.find((m) => m.id === 'alm:r2').ep, 1, 'r2 stuck at the old ep');
+    assert.equal(mid.find((m) => m.id === 'alm:r3').ep, 2, 'r3 migrated (loop continues past errors)');
+
+    // resume: migrates the stuck row under the new keys
+    const res = await runCli(
+      ['rekey', '--resume', '--old-invite', oldInviteFile, '--invite', newInviteFile, PASSWORD, '--old-password', PASSWORD],
+      { env: { CLOCK_API_BASE: mock.url } },
+    );
+    assert.equal(res.code, 0, res.err);
+    assert.match(res.err, /1 to migrate/);
+    assert.match(res.err, /resume complete/);
+    const { keys: keys2 } = await unlock(newInvite, PASSWORD);
+    const man = (await apiGet('/rows', newInvite.auth_ui, mock.url)).json.rows;
+    assert.equal(man.length, 3);
+    for (const m of man) {
+      assert.equal(m.ep, 2, m.id + ' at ep2 after resume');
+      assert.equal(m.ver, 2, m.id + ' at ver+1 after resume');
+      const dec = await ctx.C.decryptRow(keys2.K_data, (await apiGet('/rows/' + m.id, newInvite.auth_ui, mock.url)).json);
+      assert.equal(dec.payload.n, Number(m.id.slice(-1)), m.id + ' payload intact');
+    }
+
+    // resume is idempotent: everything already at ep2 -> 0 to migrate
+    const again = await runCli(
+      ['rekey', '--resume', '--old-invite', oldInviteFile, '--invite', newInviteFile, PASSWORD, '--old-password', PASSWORD],
+      { env: { CLOCK_API_BASE: mock.url } },
+    );
+    assert.equal(again.code, 0, again.err);
+    assert.match(again.err, /0 to migrate/);
+  } finally {
+    await mock.close();
+  }
+});
+
+test('snapshot chmods a pre-existing world-readable file to 600', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
+  const snapFile = path.join(ctx.tmp, 'snap-existing.json');
+  fs.writeFileSync(snapFile, 'stale');
+  fs.chmodSync(snapFile, 0o644);
+  const s = await runCli(['snapshot', ctx.password, '--out', snapFile, '--invite', ctx.inviteFile]);
+  assert.equal(s.code, 0, s.err);
+  assert.equal((fs.statSync(snapFile).mode & 0o777), 0o600, 'existing file chmodded to 600');
+  assert.equal(JSON.parse(fs.readFileSync(snapFile, 'utf8')).kind, 'clock-snapshot');
+});
+
+test('restore refuses old-epoch rows before wiping; --skip-old-ep restores without them', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
+  const mock = await startMockWorker({ adminSecret: ADMIN });
+  try {
+    const b = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
+    const invite1 = JSON.parse(b.out);
+    const { ui, keys } = await unlock(invite1, PASSWORD);
+    await putRow(ui, 'alm:good', 1, 1, keys.K_data, { label: 'good' }, mock.url);
+    // junk row under a random key at ep1 — rekey --skip-undecryptable leaves
+    // it at the OLD ep while the config moves to ep2
+    const junk = await ctx.C.encryptRow(new Uint8Array(32).fill(7), 'alm:junk', 1, 1, { label: 'junk' });
+    const pj = await fetch(mock.url + '/rows/alm:junk', {
+      method: 'PUT', headers: { Authorization: 'Bearer ' + ui, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ver: 1, ep: 1, nonce: junk.nonce, ct: junk.ct }),
+    });
+    assert.equal(pj.status, 200);
+    const rk = await runCli(['rekey', PASSWORD, '--skip-undecryptable', '--invite', saveInvite('oe-1.json', invite1)],
+      { env: { CLOCK_API_BASE: mock.url } });
+    assert.equal(rk.code, 0, rk.err);
+    const invite2 = JSON.parse(rk.out);
+
+    // snapshot of the mixed-epoch state
+    const snapFile = path.join(ctx.tmp, 'snap-oldep.json');
+    const s = await runCli(['snapshot', PASSWORD, '--out', snapFile, '--invite', saveInvite('oe-2.json', invite2)],
+      { env: { CLOCK_API_BASE: mock.url } });
+    assert.equal(s.code, 0, s.err);
+    const snap = JSON.parse(fs.readFileSync(snapFile, 'utf8'));
+    assert.equal(snap.rows.find((r) => r.id === 'alm:good').ep, 2);
+    assert.equal(snap.rows.find((r) => r.id === 'alm:junk').ep, 1, 'junk row snapshotted at the old ep');
+
+    // plain restore REFUSES (nothing wiped yet)
+    const refuse = await runCli(['restore', snapFile], { env: { CLOCK_API_BASE: mock.url } });
+    assert.equal(refuse.code, 2);
+    assert.match(refuse.err, /older epoch/);
+    assert.match(refuse.err, /skip-old-ep/);
+
+    // --skip-old-ep proceeds: good row verbatim, junk row left out
+    const r = await runCli(['restore', snapFile, '--skip-old-ep'], { env: { CLOCK_API_BASE: mock.url } });
+    assert.equal(r.code, 0, r.err);
+    const man = (await apiGet('/rows', snap.auth.auth_ui, mock.url)).json.rows;
+    assert.equal(man.length, 1);
+    assert.equal(man[0].id, 'alm:good');
+    assert.equal(man[0].ep, 2, 'good row restored at its own ep');
+  } finally {
+    await mock.close();
+  }
+});
+
+test('secret flags read env fallbacks; --invite bad path names the file', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {
+  const mock = await startMockWorker({ adminSecret: ADMIN });
+  try {
+    const b = await runCli(['bootstrap', PASSWORD], { env: { CLOCK_API_BASE: mock.url } });
+    const invite = JSON.parse(b.out);
+    const NEWPW = 'rotated-env-password-0123456789-abcdefghijklmnop';
+    const rw = await runCli(['rewrap', PASSWORD, '--invite', saveInvite('env-1.json', invite)],
+      { env: { CLOCK_API_BASE: mock.url, CLOCK_NEW_PASSWORD: NEWPW } });
+    assert.equal(rw.code, 0, rw.err);
+    const invite2 = JSON.parse(rw.out);
+    const cfgOk = await runCli(['config', NEWPW, '--invite', saveInvite('env-2.json', invite2)],
+      { env: { CLOCK_API_BASE: mock.url } });
+    assert.equal(cfgOk.code, 0, 'new password (from env) unlocks the rewrap');
+
+    const badPath = await runCli(['config', PASSWORD, '--invite', path.join(ctx.tmp, 'nope.json')],
+      { env: { CLOCK_API_BASE: mock.url } });
+    assert.equal(badPath.code, 2);
+    assert.match(badPath.err, /invite file not found/);
+  } finally {
+    await mock.close();
+  }
 });
 
 test('bootstrap --force wipes; --passwordless variant; --qr terminal render', { skip: !CRYPTO_PATH && 'client crypto lib missing' }, async () => {

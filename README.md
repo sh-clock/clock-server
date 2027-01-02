@@ -21,7 +21,10 @@ capability handles (`AUTH_UI`, `AUTH_CLOCK`) it gates on but cannot use.
   hibernation). SQLite-backed; single-writer, so the ver/ep/maxver
   arbitration and the 120/min rate counter are strictly race-free.
 - `src/backup.ts` — §14 daily D1 snapshot (rows, maxver, config incl.
-  private column), 7-day retention.
+  private column), 7-day retention. NOTE: `config_backup.private` stores
+  BOTH bearer tokens in plaintext — any credential that can read this D1
+  database is equivalent to full read/write API access. Treat D1 read
+  scopes like the ADMIN_SECRET itself.
 - `src/auth.ts` — hex64 decode + constant-time double-HMAC comparison.
 - `src/responses.ts` — the §5 error policy, including the byte-exact
   silent drop (404, `Content-Length: 0`, no body, no `WWW-Authenticate`).

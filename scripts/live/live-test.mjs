@@ -105,7 +105,7 @@ function skip(name, why) {
 }
 function info(msg) { console.log('  [info] ' + msg); }
 function section(title) { console.log('\n== ' + title + ' =='); }
-function mask(s) { return s ? s.slice(0, 6) + '…(' + s.length + ' chars)' : '(none)'; }
+function mask(s) { return s ? s.slice(0, 4) + '…(' + s.length + ' chars)' : '(none)'; }
 
 function summary() {
   console.log('\n' + '='.repeat(72));

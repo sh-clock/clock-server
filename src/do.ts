@@ -388,22 +388,27 @@ export class Store extends DurableObject<Env> {
 
     // Force re-bootstrap is DESTRUCTIVE (§8.1): wipe rows + maxver
     // (+ rate counters) and reset ver; ep per the v5.1 field (default 1).
+    // One transaction so a DO eviction mid-wipe cannot leave the wiped
+    // rows under the old config (storage.transactionSync rolls back on
+    // throw; raw SQL BEGIN/COMMIT is rejected by the runtime).
     const sql = this.ctx.storage.sql;
-    sql.exec("DELETE FROM rows");
-    sql.exec("DELETE FROM maxver");
-    sql.exec("DELETE FROM writes");
-    sql.exec(
-      "INSERT OR REPLACE INTO config " +
-        "(k, kdf, kdf_params, salt, wrapped, ep, ver, auth_ui, auth_clock) " +
-        "VALUES (0, ?, ?, ?, ?, ?, 1, ?, ?)",
-      kdf,
-      JSON.stringify(params),
-      salt,
-      wrappedStr,
-      ep,
-      authUi,
-      authClock,
-    );
+    this.ctx.storage.transactionSync(() => {
+      sql.exec("DELETE FROM rows");
+      sql.exec("DELETE FROM maxver");
+      sql.exec("DELETE FROM writes");
+      sql.exec(
+        "INSERT OR REPLACE INTO config " +
+          "(k, kdf, kdf_params, salt, wrapped, ep, ver, auth_ui, auth_clock) " +
+          "VALUES (0, ?, ?, ?, ?, ?, 1, ?, ?)",
+        kdf,
+        JSON.stringify(params),
+        salt,
+        wrappedStr,
+        ep,
+        authUi,
+        authClock,
+      );
+    });
     return json(200, { ver: 1, ep });
   }
 

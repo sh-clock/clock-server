@@ -80,9 +80,20 @@ export default {
   ): Promise<void> {
     // §14 daily backup (03:00 UTC cron, wrangler.jsonc triggers). The cron
     // carries NO admin secret: /internal/backup is trusted only because it
-    // is stub-binding-reachable (see the guard in fetch()).
+    // is stub-binding-reachable (see the guard in fetch()). A failed backup
+    // surfaces in the worker logs (the DO's own error path).
     ctx.waitUntil(
-      env.STORE.get(env.STORE.idFromName("main")).fetch("https://do/internal/backup"),
+      env.STORE
+        .get(env.STORE.idFromName("main"))
+        .fetch("https://do/internal/backup")
+        .then((res) => {
+          if (res.status !== 200) {
+            console.error(`cron backup failed: /internal/backup -> ${res.status}`);
+          }
+        })
+        .catch((e: unknown) => {
+          console.error("cron backup error:", e instanceof Error ? e.message : String(e));
+        }),
     );
   },
 } satisfies ExportedHandler<Env>;

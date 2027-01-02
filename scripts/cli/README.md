@@ -25,9 +25,10 @@ single-file UMD, no transitive deps).
 | `config [password]` | §8.2 | Unlocks the invite, `GET /config` with the invite-derived bearer, prints the clear config + the ep-vs-invite staleness check (§8.6). |
 | `rewrap <password> [--new-password X]` | §8.3, §15 Type A | Fetches config, unwraps AES1, re-wraps it under a fresh salt (+ new KEK when `--new-password`), `PUT /bootstrap/rewrap`. Rows, ep and the clock are untouched. Prints the updated invite. |
 | `tokens --rotate-ui [--rotate-clock]` | §8.4 | Generates random hex64 token(s), `PUT /bootstrap/tokens`, prints them once. Non-destructive (no re-key); distribution is your job. |
-| `rekey <password> [--new-password X] [--keep-tokens] [--skip-undecryptable] [--qr]` | §8.7, §15 Type B | The big one, in the v5.1 order: unlock → read+decrypt ALL rows → new AES1' + wrap' → `PUT /bootstrap/rekey` (atomic ep+1) → re-encrypt every row (fresh nonce, ver+1, ep') → verify. Prints the new invite; reminds you to re-provision the clock (§8.5) and re-unlock phones. Refuses to run if any row fails to decrypt (unless `--skip-undecryptable`). |
-| `snapshot <out.json> [password]` | §14 | Dumps config + both bearer tokens + every row envelope verbatim (mode 600). The restore input. |
-| `restore <snapshot.json>` | §14 | Force-bootstraps at the snapshot's ep (v5.1 A6), PUTs every row verbatim (ver/ep preserved), verifies byte-identical envelopes + manifest. |
+| `rekey <password> [--new-password X] [--keep-tokens] [--skip-undecryptable] [--qr]` | §8.7, §15 Type B | The big one, in the v5.1 order: unlock → read+decrypt ALL rows → new AES1' + wrap' → `PUT /bootstrap/rekey` (atomic ep+1) → print the new invite IMMEDIATELY → re-encrypt every row (fresh nonce, ver+1, ep') → verify. Reminds you to re-provision the clock (§8.5) and re-unlock phones. Refuses to run if any row fails to decrypt (unless `--skip-undecryptable`). |
+| `rekey --resume --old-invite <old.json>` | §15 recovery | Finishes a rekey whose CLI died mid-migration (the commit had landed, rows only partly migrated). Rows already at the new ep are skipped; the rest are decrypted under the old invite and re-encrypted under the new one. Idempotent. Old password: `--old-password` / `CLOCK_OLD_PASSWORD` / TTY prompt. |
+| `snapshot [password] --out <file>` | §14 | Dumps config + both bearer tokens + every row envelope verbatim (mode 600, chmod'd on every write). The restore input. |
+| `restore <snapshot.json> [--skip-old-ep]` | §14 | Force-bootstraps at the snapshot's ep (v5.1 A6), PUTs every row verbatim (ver/ep preserved), verifies byte-identical envelopes + manifest. Old-epoch rows (from `rekey --skip-undecryptable` or a mid-rekey crash) refuse the restore unless `--skip-old-ep`. |
 | `setup [password] [--ssid S] [--wifi-pass P] [--base URL] [--confirm-sas NNNNNN]` | §8.5 | The CLI side of the SoftAP setup channel (default `http://192.168.4.1`): ephemeral X25519 → `POST /setup/hello` → `K_setup` = HKDF-SHA256(shared, `""`, `"clock-v5/setup"`) → 6-digit SAS (`u32be(HMAC-SHA256(K_setup,"sas")[0:4]) % 1e6`, zero-padded — the v5.1 pinned derivation) → user confirms → sealed `{aes1, auth_clock, wifi_ssid?, wifi_pass?}` (AAD `"setup"`) via `POST /setup/seal`. Wrong/missing SAS aborts before anything is sealed. |
 | `dump-invite [password]` | §8.6 | Invite summary (ep, kdf, shapes, AUTH_UI **prefix only**) + optional unlock check. Never prints key material. |
 | `help`, `--version` | | usage / version |
@@ -53,10 +54,12 @@ filenames).
 
 ## Security notes
 
-- **argv leaks the password.** A password passed as a positional argument is
-  visible to every process on the machine (`ps`). Prefer
-  `CLOCK_PASSWORD=<...> clock-cli ...` or `CLOCK_PASSWORD_FILE` — the
-  positional form exists for interactive convenience only.
+- **argv leaks secrets.** A password passed as a positional argument (or
+  `--new-password` / `--wifi-pass` as a flag value) is visible to every
+  process on the machine (`ps`). Prefer the env forms — `CLOCK_PASSWORD`,
+  `CLOCK_NEW_PASSWORD`, `CLOCK_OLD_PASSWORD`, `CLOCK_WIFI_SSID`,
+  `CLOCK_WIFI_PASS` — or the `*_FILE` variants; the argv forms exist for
+  interactive convenience only.
 - **Zeroization where practical in JS**: the KEK is zeroized immediately after
   the AES1 unwrap (§3: it exists only transiently), and AES1/subkeys are
   zeroized at command end. Derived hex strings (bearer tokens) cannot be
@@ -117,7 +120,7 @@ Against the real worker, in this order (see `scripts/live/README.md` for the
 caveats — this regenerates live state and restores it):
 
 ```
-node scripts/cli/clock-cli.mjs snapshot /tmp/orig.json          # 1. safety net
+node scripts/cli/clock-cli.mjs snapshot --out /tmp/orig.json   # 1. safety net
 node scripts/cli/clock-cli.mjs rekey <password>                 # 2. real rows ver+1
 node scripts/cli/clock-cli.mjs bootstrap <password> --force     # 3. fresh state
 node scripts/cli/clock-cli.mjs config <password> --invite <new> # 4. sanity

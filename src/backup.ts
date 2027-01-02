@@ -8,7 +8,11 @@ import { asBlob, asNum, asStr } from "./util";
  * triggered by the Worker's 03:00 UTC cron via /internal/backup.
  *
  * The DO -> D1 copy is opaque byte-passthrough: envelopes move verbatim,
- * nothing is decrypted or validated here.
+ * nothing is decrypted or validated here. Rows/maxver are copied in
+ * id-cursor pages of 100 so memory stays bounded regardless of row count
+ * (one materialize-everything batch would OOM the DO's 128 MB at
+ * ~1.5-2k max-size rows); each page is its own atomic D1 batch, so a
+ * mid-backup failure leaves a partial day that the next run rebuilds.
  */
 
 function utcDay(ms: number): string {
@@ -24,33 +28,60 @@ export async function runBackup(
   // BACKUP_RETENTION = 7 daily snapshots: keep day >= today-6, prune older.
   const cutoff = utcDay(now - 6 * 86_400_000);
 
-  const stmts: D1PreparedStatement[] = [
-    // Idempotent re-run for the same day (tests, cron retries).
+  // Idempotent re-run for the same day (tests, cron retries) + retention
+  // prune — first, so a later failure never resurrects stale rows.
+  await db.batch([
     db.prepare("DELETE FROM backup WHERE day = ?").bind(day),
     db.prepare("DELETE FROM maxver_backup WHERE day = ?").bind(day),
     db.prepare("DELETE FROM config_backup WHERE day = ?").bind(day),
-    // Retention prune.
     db.prepare("DELETE FROM backup WHERE day < ?").bind(cutoff),
     db.prepare("DELETE FROM maxver_backup WHERE day < ?").bind(cutoff),
     db.prepare("DELETE FROM config_backup WHERE day < ?").bind(cutoff),
-  ];
+  ]);
 
-  for (const r of doSql.exec("SELECT id, ver, ep, nonce, ct FROM rows").toArray()) {
-    stmts.push(
-      db
-        .prepare(
-          "INSERT INTO backup (day, id, ver, ep, nonce, ct) VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(day, asStr(r.id), asNum(r.ver), asNum(r.ep), asBlob(r.nonce), asBlob(r.ct)),
+  let rowsCopied = 0;
+  let cursor = "";
+  for (;;) {
+    const page = doSql
+      .exec(
+        "SELECT id, ver, ep, nonce, ct FROM rows WHERE id > ? ORDER BY id LIMIT 100",
+        cursor,
+      )
+      .toArray();
+    if (page.length === 0) break;
+    await db.batch(
+      page.map((r) =>
+        db
+          .prepare(
+            "INSERT INTO backup (day, id, ver, ep, nonce, ct) VALUES (?, ?, ?, ?, ?, ?)",
+          )
+          .bind(day, asStr(r.id), asNum(r.ver), asNum(r.ep), asBlob(r.nonce), asBlob(r.ct)),
+      ),
     );
+    rowsCopied += page.length;
+    const last = page[page.length - 1];
+    if (last === undefined) break;
+    cursor = asStr(last.id);
   }
 
-  for (const r of doSql.exec("SELECT id, maxver FROM maxver").toArray()) {
-    stmts.push(
-      db
-        .prepare("INSERT INTO maxver_backup (day, id, maxver) VALUES (?, ?, ?)")
-        .bind(day, asStr(r.id), asNum(r.maxver)),
+  let maxverCopied = 0;
+  cursor = "";
+  for (;;) {
+    const page = doSql
+      .exec("SELECT id, maxver FROM maxver WHERE id > ? ORDER BY id LIMIT 100", cursor)
+      .toArray();
+    if (page.length === 0) break;
+    await db.batch(
+      page.map((r) =>
+        db
+          .prepare("INSERT INTO maxver_backup (day, id, maxver) VALUES (?, ?, ?)")
+          .bind(day, asStr(r.id), asNum(r.maxver)),
+      ),
     );
+    maxverCopied += page.length;
+    const last = page[page.length - 1];
+    if (last === undefined) break;
+    cursor = asStr(last.id);
   }
 
   const cfg = doSql
@@ -75,13 +106,12 @@ export async function runBackup(
       auth_ui: asStr(cfg.auth_ui),
       auth_clock: asStr(cfg.auth_clock),
     };
-    stmts.push(
+    await db.batch([
       db
         .prepare("INSERT INTO config_backup (day, clear, private) VALUES (?, ?, ?)")
         .bind(day, JSON.stringify(clear), JSON.stringify(privateColumn)),
-    );
+    ]);
   }
 
-  await db.batch(stmts);
-  return json(200, {});
+  return json(200, { ok: true, rows: rowsCopied, maxver: maxverCopied });
 }

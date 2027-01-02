@@ -158,4 +158,24 @@ describe("backup surface hygiene", () => {
       await call("GET", "/internal/backup", { bearer: "ff".repeat(32) }),
     );
   });
+
+  it("paginates: 105 rows (past the 100-row page boundary) all land in D1", async () => {
+    // 105 PUTs sit inside the §16 120/min write budget.
+    for (let i = 0; i < 105; i++) {
+      expect((await putRow(`alm:pg${String(i).padStart(3, "0")}`, 1, 1)).status).toBe(200);
+    }
+    await runCron();
+    const nRows = await d1All("SELECT id FROM backup WHERE day = ?", day(0));
+    const nMv = await d1All("SELECT id FROM maxver_backup WHERE day = ?", day(0));
+    expect(nRows.length).toBe(105);
+    expect(nMv.length).toBe(105);
+    // cursor pagination must not drop or duplicate across the boundary
+    const ids = (
+      await d1All("SELECT id FROM backup WHERE day = ? ORDER BY id", day(0))
+    ).map((r) => r.id);
+    expect(ids.length).toBe(105);
+    expect(new Set(ids).size).toBe(105);
+    expect(ids[0]).toBe("alm:pg000");
+    expect(ids[104]).toBe("alm:pg104");
+  });
 });

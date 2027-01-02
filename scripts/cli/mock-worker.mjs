@@ -46,10 +46,13 @@ function isU32(n, min) {
   return typeof n === 'number' && Number.isInteger(n) && n >= min && n <= U32_MAX;
 }
 function b64ToBytes(s) {
-  if (typeof s !== 'string') return null;
+  if (typeof s !== 'string' || s.length === 0 || s.length % 4 !== 0) return null;
+  // strict parity with the worker's atob (util.ts): charset + padding only,
+  // no lenient whitespace/urlsafe skipping.
+  if (!/^[A-Za-z0-9+/]+={0,2}$/.test(s)) return null;
   const b = Buffer.from(s, 'base64');
-  // re-encode round trip must match for strictness (padding etc. — lenient here)
-  return b.length === 0 && s.length > 0 ? null : new Uint8Array(b);
+  if (b.toString('base64') !== s) return null;
+  return new Uint8Array(b);
 }
 function tokensEqual(a, b) {
   // constant-time over the hex-decoded 32 bytes when both are hex64 (§4);
@@ -217,6 +220,14 @@ export async function startMockWorker({ adminSecret, host = '127.0.0.1', port = 
       }
       if (req.method === 'PUT' || req.method === 'DELETE') {
         if (cls !== 'ui') { res.writeHead(403, { 'Content-Length': 0 }); return res.end(); } // §9
+        // Test hook: MOCK_FAIL_ROW_PUT=<k> fails the k-th row PUT with a 500
+        // (simulates a mid-rekey server/CLI failure for the --resume tests).
+        if (req.method === 'PUT' && process.env.MOCK_FAIL_ROW_PUT !== undefined) {
+          state.failRowPutCount = (state.failRowPutCount ?? 0) + 1;
+          if (state.failRowPutCount === Number(process.env.MOCK_FAIL_ROW_PUT)) {
+            return json(res, 500, { error: 'mock_fail' });
+          }
+        }
         if (!takeRateSlot()) return rate429(res);
         if (req.method === 'DELETE') { // §9 ver-conditioned delete
           if (!ROW_ID_RE.test(id)) return err400(res, 'bad_id');

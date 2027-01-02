@@ -376,12 +376,12 @@ export function renderQrTerminal(text, { invert = false, quiet = 4 } = {}) {
 // ------------------------------------------------------- argument parsing
 
 const VALUE_OPTS = new Set([
-  'api-base', 'admin-secret', 'invite', 'new-password', 'confirm-sas',
-  'ssid', 'wifi-pass', 'base', 'out',
+  'api-base', 'admin-secret', 'invite', 'new-password', 'old-password',
+  'old-invite', 'confirm-sas', 'ssid', 'wifi-pass', 'base', 'out',
 ]);
 const KNOWN_FLAGS = new Set([
   'force', 'qr', 'qr-invert', 'passwordless', 'rotate-ui', 'rotate-clock',
-  'keep-tokens', 'skip-undecryptable', 'help',
+  'keep-tokens', 'skip-undecryptable', 'resume', 'skip-old-ep', 'help',
 ]);
 const COMMANDS = new Set([
   'bootstrap', 'config', 'rewrap', 'tokens', 'rekey', 'snapshot', 'restore',
@@ -451,6 +451,9 @@ export function resolveCredentials(opts, env = process.env) {
   let inviteSource = inviteJson ? 'env' : null;
   if (!inviteJson) {
     const inviteFile = opts.invite || env.CLOCK_INVITE_FILE || e2eFile('TEST_invite.json');
+    if (opts.invite && !fs.existsSync(opts.invite)) {
+      throw new UsageError('invite file not found: ' + opts.invite);
+    }
     if (inviteFile && fs.existsSync(inviteFile)) {
       inviteJson = readCredentialFile(inviteFile);
       inviteSource = 'file';
@@ -597,7 +600,7 @@ async function cmdRewrap(parsed, creds) {
   const adminSecret = needAdmin(creds);
   const invite = needInvite(creds);
   const oldPassword = resolvePassword(parsed, creds);
-  const newPassword = parsed.opts['new-password'];
+  const newPassword = parsed.opts['new-password'] ?? process.env.CLOCK_NEW_PASSWORD?.trim();
   if (newPassword !== undefined && newPassword.length < 40) {
     throw new UsageError('--new-password must be >= 40 characters (§2)');
   }
@@ -663,10 +666,11 @@ async function cmdTokens(parsed, creds) {
  */
 async function cmdRekey(parsed, creds) {
   const C = loadClientCrypto();
+  if (parsed.flags.has('resume')) return cmdRekeyResume(parsed, creds, C);
   const adminSecret = needAdmin(creds);
   const invite = needInvite(creds);
   const oldPassword = resolvePassword(parsed, creds);
-  const newPassword = parsed.opts['new-password'];
+  const newPassword = parsed.opts['new-password'] ?? process.env.CLOCK_NEW_PASSWORD?.trim();
   if (newPassword !== undefined && newPassword.length < 40) {
     throw new UsageError('--new-password must be >= 40 characters (§2)');
   }
@@ -726,6 +730,17 @@ async function cmdRekey(parsed, creds) {
     throw new CliError('unexpected rekey response (expected ep ' + (cfg.ep + 1) + '): ' + rk.text);
   }
 
+  // 3b. Print the new invite IMMEDIATELY: salt2/AES1' exist only in this
+  // process, so if it dies mid-migration the invite is the only way to
+  // derive the new keys. Recovery is `rekey --resume` (idempotent).
+  const newInvite = buildInvite({
+    ep: ep2, salt: hex(salt2), wrapped: wrapped2,
+    authUi: (keepTokens ? invite.auth_ui : ui2).toLowerCase(),
+  });
+  process.stdout.write(JSON.stringify(newInvite, null, 2) + '\n');
+  log('NEW INVITE ABOVE — save it NOW. If this command dies before finishing,');
+  log('recover with: clock-cli rekey --resume --old-invite <this-rekey\'s-old-invite.json>');
+
   // 4. Re-encrypt EVERY row: fresh nonce, ver+1, ep' (now ep' == config ep).
   const writer = keepTokens ? ui : ui2;
   const errors = [];
@@ -739,7 +754,8 @@ async function cmdRekey(parsed, creds) {
   }
   if (errors.length) {
     throw new CliError('rekey commit landed (ep=' + ep2 + ') but row re-encryption had failures:\n  ' +
-      errors.join('\n  ') + '\nRe-run `rekey` with a fresh invite, or `restore` from a snapshot.');
+      errors.join('\n  ') + '\nThe new invite was printed above. Finish the migration with:\n' +
+      '  clock-cli rekey --resume --old-invite <the-old-invite.json>');
   }
 
   // 5. Verify: manifest at ver+1/ep', every row decrypts under K_data'.
@@ -760,12 +776,7 @@ async function cmdRekey(parsed, creds) {
   }
   log(`verified: ${decrypted.length} row(s) at ep=${ep2}, ver+1, decrypting under the new K_data'`);
 
-  // 6. Print the new invite (§8.6) + the §15 step-5 obligations.
-  const newInvite = buildInvite({
-    ep: ep2, salt: hex(salt2), wrapped: wrapped2,
-    authUi: (keepTokens ? invite.auth_ui : ui2).toLowerCase(),
-  });
-  process.stdout.write(JSON.stringify(newInvite, null, 2) + '\n');
+  // 6. §15 step-5 obligations (the invite itself was printed at 3b).
   printQrMaybe(parsed.flags, newInvite);
   log('Type B rekey complete (§15): ep ' + cfg.ep + ' -> ' + ep2 + ', fresh AES1, all rows re-encrypted.');
   log('NEXT (§15 step 5): re-provision the CLOCK over the setup channel (`setup`, §8.5) —');
@@ -774,13 +785,108 @@ async function cmdRekey(parsed, creds) {
   zero(aes1, keys.K_data, keys.K_c2u, keys.AUTH_UI, aes1b, keys2.K_data, keys2.K_c2u, keys2.AUTH_UI);
 }
 
+/**
+ * §15 recovery: finish a rekey whose CLI died mid-migration. The commit
+ * (atomic ep+1 + new wrapped + rotated tokens) already landed; some rows may
+ * still sit at the old epoch. Idempotent: rows already at the config ep are
+ * left alone, the rest are decrypted under the OLD invite's keys and
+ * re-encrypted at ver+1/ep' under the new keys.
+ */
+async function cmdRekeyResume(parsed, creds, C) {
+  const newInvite = needInvite(creds); // the invite the interrupted rekey printed
+  const newPassword = resolvePassword(parsed, creds); // positional stays the (new) password
+  const oldInviteFile = parsed.opts['old-invite'];
+  if (!oldInviteFile) {
+    throw new UsageError('rekey --resume needs the OLD invite (pre-rekey): --old-invite <file>');
+  }
+  if (!fs.existsSync(oldInviteFile)) throw new UsageError('old invite file not found: ' + oldInviteFile);
+  let oldInvite;
+  try { oldInvite = JSON.parse(fs.readFileSync(oldInviteFile, 'utf8')); } catch (e) {
+    throw new UsageError('old invite is not valid JSON: ' + e.message);
+  }
+  let oldPassword = parsed.opts['old-password'] ?? process.env.CLOCK_OLD_PASSWORD?.trim();
+  if (oldPassword === undefined && process.stdin.isTTY) {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
+    oldPassword = (await rl.question('OLD invite password (pre-rekey): ')).trim();
+    rl.close();
+  }
+  if (!oldPassword) {
+    throw new UsageError('old password required (--old-password, CLOCK_OLD_PASSWORD, or TTY prompt)');
+  }
+  if (oldPassword.length < 40) {
+    throw new UsageError('old password must be >= 40 characters (§2)');
+  }
+
+  const nu = await unlockFromInvite(C, newInvite, newPassword);
+  const ou = await unlockFromInvite(C, oldInvite, oldPassword);
+  zero(nu.kek); zero(ou.kek);
+  const cfg = await fetchConfig(creds.apiBase, nu.uiHex);
+  const ep2 = cfg.ep;
+  log(`resume: config ep=${ep2} (invite ep=${newInvite.ep}${newInvite.ep !== ep2 ? ' — using the SERVER\'s' : ''})`);
+
+  const rows = await fetchAllRows(creds.apiBase, nu.uiHex);
+  const done = [], pending = [], failed = [];
+  for (const row of rows) {
+    if (row.ep === ep2) { done.push(row.id); continue; }
+    try {
+      const { payload } = await C.decryptRow(ou.keys.K_data, row);
+      pending.push({ row, payload });
+    } catch (e) {
+      failed.push({ id: row.id, err: e.message });
+    }
+  }
+  if (failed.length && !parsed.flags.has('skip-undecryptable')) {
+    throw new CliError(
+      `${failed.length} row(s) decrypt under NEITHER key set — refusing to resume: ` +
+      failed.map((f) => f.id).join(', '),
+      { hint: 'inspect them, or pass --skip-undecryptable to abandon them' },
+    );
+  }
+  if (failed.length) log(`WARNING: abandoning ${failed.length} undecryptable row(s): ${failed.map((f) => f.id).join(', ')}`);
+  log(`resume: ${done.length} row(s) already at ep=${ep2}, ${pending.length} to migrate`);
+
+  const errors = [];
+  for (const { row, payload } of pending) {
+    const envl = await C.encryptRow(nu.keys.K_data, row.id, row.ver + 1, ep2, payload);
+    const r = await putRowPaced(creds.apiBase, nu.uiHex, row.id,
+      { ver: row.ver + 1, ep: ep2, nonce: envl.nonce, ct: envl.ct });
+    if (!(r.status === 200 && r.json?.ver === row.ver + 1 && r.json?.deleted !== true)) {
+      errors.push(`${row.id}: PUT -> ${r.status} ${r.text.slice(0, 80)}`);
+    }
+  }
+  if (errors.length) {
+    throw new CliError('resume incomplete — re-run `rekey --resume` (idempotent):\n  ' + errors.join('\n  '));
+  }
+
+  // Verify: manifest all at ep', every row decrypts under the new K_data'.
+  const manifest2 = await getManifest(creds.apiBase, nu.uiHex);
+  const migrated = pending.map((p) => p.row.id);
+  const verProblems = pending.filter(({ row }) => {
+    const m = manifest2.find((x) => x.id === row.id);
+    return !m || m.ver !== row.ver + 1 || m.ep !== ep2;
+  });
+  if (verProblems.length) {
+    throw new CliError('post-resume verification failed (manifest): ' + verProblems.map((v) => v.row.id).join(', '));
+  }
+  for (const { row, payload } of pending) {
+    const g = await req(creds.apiBase, 'GET', '/rows/' + row.id, { token: nu.uiHex });
+    const dec = g.status === 200 ? await C.decryptRow(nu.keys.K_data, g.json).catch(() => null) : null;
+    if (!dec || JSON.stringify(dec.payload) !== JSON.stringify(payload)) {
+      throw new CliError('post-resume verification failed (payload mismatch): ' + row.id);
+    }
+  }
+  log(`resume complete: ${done.length + migrated.length} row(s) at ep=${ep2} (migrated ${migrated.length}), ` +
+    'all decrypting under the new K_data\'');
+  zero(nu.aes1, nu.keys.K_data, nu.keys.K_c2u, nu.keys.AUTH_UI, ou.aes1, ou.keys.K_data, ou.keys.K_c2u, ou.keys.AUTH_UI);
+}
+
 /** §14 snapshot: config + tokens + every row envelope, verbatim, mode 600. */
 async function cmdSnapshot(parsed, creds) {
   const C = loadClientCrypto();
   const invite = needInvite(creds);
-  const password = resolvePassword(parsed, creds, 1); // <outFile> [password]
-  const outFile = parsed.opts.out ?? parsed.positional[0];
-  if (!outFile) throw new UsageError('snapshot needs an output file (positional or --out)');
+  const password = resolvePassword(parsed, creds); // [password] — same convention as bootstrap
+  const outFile = parsed.opts.out;
+  if (!outFile) throw new UsageError('snapshot needs --out <file>');
   const { aes1, kek, keys, uiHex, clockHex } = await unlockFromInvite(C, invite, password);
   zero(kek);
   const cfg = await fetchConfig(creds.apiBase, uiHex);
@@ -796,6 +902,7 @@ async function cmdSnapshot(parsed, creds) {
     rows: rows.map(({ id, ver, ep, nonce, ct }) => ({ id, ver, ep, nonce, ct })),
   };
   fs.writeFileSync(outFile, JSON.stringify(snap, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(outFile, 0o600); // writeFileSync mode applies only at creation
   log(`snapshot OK (§14): ${rows.length} row(s), ep=${cfg.ep}, config ver=${cfg.ver} -> ${outFile}`);
   log('SENSITIVE: the snapshot holds the wrapped master key + BOTH bearer tokens —');
   log('store it outside the repo (the .gitignore guards, but the disk copy is yours to protect).');
@@ -828,7 +935,23 @@ async function cmdRestore(parsed, creds) {
       throw new UsageError('snapshot row failed validation: ' + JSON.stringify(row).slice(0, 80));
     }
   }
-  log(`restore (§14): force-wipe + re-bootstrap at ep=${cfg.ep}, then ${rows.length} row(s) verbatim`);
+  // Old-epoch rows (left by `rekey --skip-undecryptable`, or a mid-rekey
+  // crash) cannot be re-PUT verbatim: the DO rejects body.ep !== config ep
+  // (stale_epoch, §9). Surface them BEFORE the destructive wipe.
+  const skipOldEp = parsed.flags.has('skip-old-ep');
+  const oldEpRows = rows.filter((r) => r.ep !== cfg.ep);
+  if (oldEpRows.length && !skipOldEp) {
+    throw new UsageError(
+      `snapshot holds ${oldEpRows.length} row(s) at an older epoch (${oldEpRows.map((r) => r.id).join(', ')}) — ` +
+      'they cannot be restored verbatim (stale_epoch). Migrate them first (rekey --resume), ' +
+      'or pass --skip-old-ep to restore without them.');
+  }
+  if (oldEpRows.length) {
+    log(`WARNING: skipping ${oldEpRows.length} old-epoch row(s): ${oldEpRows.map((r) => r.id).join(', ')}`);
+  }
+  const restoreRows = skipOldEp ? rows.filter((r) => r.ep === cfg.ep) : rows;
+
+  log(`restore (§14): force-wipe + re-bootstrap at ep=${cfg.ep}, then ${restoreRows.length} row(s) verbatim`);
 
   // Force-bootstrap DESTRUCTIVELY wipes rows + maxver; "ep" (v5.1 A6) replays
   // the snapshot's own epoch. Then every envelope is PUT verbatim (ver/ep
@@ -845,23 +968,25 @@ async function cmdRestore(parsed, creds) {
     throw new CliError('force-bootstrap failed: ' + rb.status + ' ' + rb.text);
   }
   const errors = [];
-  for (const row of rows) {
+  for (const row of restoreRows) {
     const r = await putRowPaced(creds.apiBase, auth.auth_ui, row.id,
       { ver: row.ver, ep: row.ep, nonce: row.nonce, ct: row.ct });
     if (!(r.status === 200 && r.json?.ver === row.ver && r.json?.nonce === row.nonce && r.json?.ct === row.ct)) {
       errors.push(`${row.id}: PUT -> ${r.status} ${r.text.slice(0, 80)}`);
     }
   }
-  if (errors.length) throw new CliError('row restore failures:\n  ' + errors.join('\n  '));
+  if (errors.length) {
+    throw new CliError('row restore failures (re-run `restore` — it is idempotent):\n  ' + errors.join('\n  '));
+  }
 
   // Verify: manifest + every envelope byte-identical (§14 drill exit check).
   const manifest = await getManifest(creds.apiBase, auth.auth_ui);
-  const same = manifest.length === rows.length && rows.every((row) => {
+  const same = manifest.length === restoreRows.length && restoreRows.every((row) => {
     const m = manifest.find((x) => x.id === row.id);
     return m && m.ver === row.ver && m.ep === row.ep;
   });
   if (!same) throw new CliError('post-restore manifest mismatch (§14 verification)');
-  for (const row of rows) {
+  for (const row of restoreRows) {
     const g = await req(creds.apiBase, 'GET', '/rows/' + row.id, { token: auth.auth_ui });
     if (!(g.status === 200 && g.json?.nonce === row.nonce && g.json?.ct === row.ct && g.json?.ver === row.ver)) {
       throw new CliError('post-restore envelope mismatch: ' + row.id);
@@ -869,7 +994,7 @@ async function cmdRestore(parsed, creds) {
   }
   const cfg2 = await fetchConfig(creds.apiBase, auth.auth_ui);
   const cfgSame = cfg2.salt === cfg.salt && cfg2.wrapped === cfg.wrapped && cfg2.ep === cfg.ep;
-  log(`restore OK (§14): ${rows.length} row(s) verbatim (byte-identical), config ` +
+  log(`restore OK (§14): ${restoreRows.length} row(s) verbatim (byte-identical), config ` +
     (cfgSame ? 'identical' : `MISMATCH (salt/wrapped/ep changed!)`) +
     `, config ver=${cfg2.ver} (§8.1 force resets ver to 1 — cosmetic)`);
   if (!cfgSame) throw new CliError('restored config does not match the snapshot');
@@ -937,7 +1062,8 @@ async function cmdSetup(parsed, creds) {
   if (!confirmed) throw new CliError('SAS not confirmed');
 
   // WiFi credentials ride the same sealed payload (extension F9).
-  let wifiSsid = parsed.opts.ssid, wifiPass = parsed.opts['wifi-pass'];
+  let wifiSsid = parsed.opts.ssid ?? process.env.CLOCK_WIFI_SSID?.trim(),
+      wifiPass = parsed.opts['wifi-pass'] ?? process.env.CLOCK_WIFI_PASS?.trim();
   if (process.stdin.isTTY) {
     const rl = readline.createInterface({ input: process.stdin, output: process.stderr });
     if (wifiSsid === undefined) {
@@ -1038,15 +1164,22 @@ Commands (spec refs: docs/PROTOCOL_v5.0.txt):
         print them once (out-of-channel distribution is YOUR job).
   rekey <password> [--new-password X] [--keep-tokens] [--skip-undecryptable] [--qr]
         §15 Type B END-TO-END (v5.1 order): unlock -> read+decrypt all rows ->
-        new AES1' + wrap' -> PUT /bootstrap/rekey (atomic ep+1) -> re-encrypt
-        every row (fresh nonce, ver+1, ep') -> verify. Prints the new invite.
-        Remember: re-provision the clock (§8.5 'setup') + phones re-unlock.
-  snapshot <out.json> [password]
+        new AES1' + wrap' -> PUT /bootstrap/rekey (atomic ep+1) -> print the
+        new invite IMMEDIATELY -> re-encrypt every row (fresh nonce, ver+1,
+        ep') -> verify. Remember: re-provision the clock (§8.5 'setup') +
+        phones re-unlock.
+  rekey --resume --old-invite <old.json>
+        Recovery after a rekey that died mid-migration: rows already at the
+        new ep are skipped, the rest are decrypted under the old invite and
+        re-encrypted under the new one. Idempotent. Old password via
+        --old-password / CLOCK_OLD_PASSWORD / TTY prompt.
+  snapshot [password] --out <file>
         §14: dump config + both tokens + every row envelope verbatim (mode 600,
         SENSITIVE — this is the restore input).
-  restore <snapshot.json>
+  restore <snapshot.json> [--skip-old-ep]
         §14 drill: force-bootstrap at the snapshot's ep (v5.1 A6), PUT every
-        row verbatim (ver/ep preserved), verify byte-identical.
+        row verbatim (ver/ep preserved), verify byte-identical. Old-epoch
+        rows (stale_epoch) refuse the restore unless --skip-old-ep.
   setup [password] [--ssid S] [--wifi-pass P] [--base URL] [--confirm-sas NNNNNN]
         §8.5 setup channel over SoftAP HTTP (default http://192.168.4.1):
         X25519 exchange -> K_setup -> 6-digit SAS (user MUST confirm) ->
@@ -1066,6 +1199,9 @@ Credentials (flag > env > file > $CLOCK_E2E_DIR file; NEVER committed):
   admin secret   --admin-secret | CLOCK_ADMIN_SECRET | CLOCK_ADMIN_SECRET_FILE | ADMIN_SECRET.txt
   invite         --invite | CLOCK_INVITE_JSON | CLOCK_INVITE_FILE | TEST_invite.json
   password       positional | CLOCK_PASSWORD | CLOCK_PASSWORD_FILE | PASSWORD.txt
+  new password   --new-password | CLOCK_NEW_PASSWORD (rewrap/rekey)
+  old password   --old-password | CLOCK_OLD_PASSWORD (rekey --resume)
+  wifi ssid/pass --ssid/--wifi-pass | CLOCK_WIFI_SSID/CLOCK_WIFI_PASS (setup)
   crypto lib     CLOCK_CLIENT_CRYPTO (else ../client/lib/crypto.js — the ONE
                  crypto implementation, loaded by absolute path, never copied)
 
